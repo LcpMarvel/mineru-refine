@@ -85,6 +85,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -92,10 +93,11 @@ jobs:
         with:
           name: wheels-${{ matrix.platform.target }}
           path: dist
-      - name: Smoke test
+      - name: Smoke & binding tests
         run: |
           pip install dist/*.whl
           python -c "import mineru_refine; print(mineru_refine.REFINE_LOGIC_VERSION, mineru_refine.__all__)"
+          python -m unittest discover -s bindings/python/tests -v
 
   publish:
     name: publish pypi

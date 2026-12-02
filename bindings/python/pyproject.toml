@@ -22,5 +22,6 @@ Repository = "https://github.com/LcpMarvel/mineru-refine"
 [tool.maturin]
 exclude = ["dist/**", ".venv/**"]
 manifest-path = "Cargo.toml"
-module-name = "mineru_refine"
+python-source = "python"
+module-name = "mineru_refine.mineru_refine"
 features = ["pyo3/extension-module"]
