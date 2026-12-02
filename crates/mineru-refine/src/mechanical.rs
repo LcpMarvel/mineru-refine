@@ -63,15 +63,12 @@ fn unescape(s: &str) -> (String, Vec<String>) {
     (out, hits)
 }
 
+const HTTP_PREFIX: [char; 7] = ['h', 't', 't', 'p', ':', '/', '/'];
+const HTTPS_PREFIX: [char; 8] = ['h', 't', 't', 'p', 's', ':', '/', '/'];
+
 fn at_url_start(chars: &[char], i: usize) -> bool {
-    let probe = |pat: &str| {
-        chars[i..]
-            .iter()
-            .take(pat.chars().count())
-            .collect::<String>()
-            == pat
-    };
-    chars[i..].len() >= 7 && (probe("http://") || probe("https://"))
+    let tail = &chars[i..];
+    tail.starts_with(&HTTP_PREFIX) || tail.starts_with(&HTTPS_PREFIX)
 }
 
 /// URL 内的 OCR 空格：空白段紧跟在 [./?=&] 之后且后随 ASCII 字母数字时删除。
@@ -239,32 +236,46 @@ fn build_token_votes<'a>(texts: impl Iterator<Item = &'a str>) -> TokenVotes {
             *freq.entry(tok).or_insert(0) += 1;
         }
     }
-    // 排序保证确定性（HashMap 迭代序不稳定，best 平局时会抖动）
+    // 排序并按长度分桶：保证确定性（HashMap 迭代序不稳定），且仅对等长 ASCII token 逐字节比较
     let mut sorted: Vec<(&str, u64)> = freq.iter().map(|(t, n)| (t.as_str(), *n)).collect();
     sorted.sort_unstable();
+    let mut by_len: HashMap<usize, Vec<(&str, u64)>> = HashMap::new();
+    for entry in sorted {
+        by_len.entry(entry.0.len()).or_default().push(entry);
+    }
 
     let mut map: HashMap<String, String> = HashMap::new();
-    for &(t, ct) in &sorted {
-        let tc: Vec<char> = t.chars().collect();
-        let mut best: Option<(&str, u64)> = None;
-        for &(u, cu) in &sorted {
-            if u == t || cu < 4 || cu < 3 * ct {
-                continue;
+    for group in by_len.values() {
+        for &(t, ct) in group {
+            let tb = t.as_bytes();
+            let mut best: Option<(&str, u64)> = None;
+            for &(u, cu) in group {
+                if u == t || cu < 4 || cu < 3 * ct {
+                    continue;
+                }
+                let ub = u.as_bytes();
+                let mut diff_idx: Option<usize> = None;
+                let mut multi_diff = false;
+                for i in 0..tb.len() {
+                    if tb[i] != ub[i] {
+                        if diff_idx.is_some() {
+                            multi_diff = true;
+                            break;
+                        }
+                        diff_idx = Some(i);
+                    }
+                }
+                if !multi_diff
+                    && let Some(i) = diff_idx
+                    && confusable_pair(tb[i] as char, ub[i] as char)
+                    && best.map(|(_, bc)| cu > bc).unwrap_or(true)
+                {
+                    best = Some((u, cu));
+                }
             }
-            let uc: Vec<char> = u.chars().collect();
-            if uc.len() != tc.len() {
-                continue;
+            if let Some((u, _)) = best {
+                map.insert(t.to_string(), u.to_string());
             }
-            let diffs: Vec<usize> = (0..tc.len()).filter(|&i| tc[i] != uc[i]).collect();
-            if let [i] = diffs.as_slice()
-                && confusable_pair(tc[*i], uc[*i])
-                && best.map(|(_, bc)| cu > bc).unwrap_or(true)
-            {
-                best = Some((u, cu));
-            }
-        }
-        if let Some((u, _)) = best {
-            map.insert(t.to_string(), u.to_string());
         }
     }
     TokenVotes(map)

@@ -3,7 +3,9 @@
 // 每个 op 后调用一次（违反→回滚），出口处对整篇再调用一次（违反→fail-open）。
 
 use crate::types::{MineruItem, RefItem};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 /// JS 正则 `\s` 的语义（TS 版的保真白名单按它定义）：Unicode 空白 + U+FEFF（BOM），
 /// 但不含 U+0085（NEL，Rust is_whitespace 含它而 JS \s 不含）。
@@ -82,7 +84,10 @@ pub fn table_shell(body: &str) -> String {
     TR_ROW.replace_all(body, "").into_owned()
 }
 
-fn take_from_pool(pool: &mut HashMap<String, u64>, key: &str) -> bool {
+fn take_from_pool<K>(pool: &mut HashMap<K, u64>, key: &str) -> bool
+where
+    K: Borrow<str> + Eq + Hash,
+{
     match pool.get_mut(key) {
         Some(n) if *n > 0 => {
             *n -= 1;
@@ -96,21 +101,14 @@ fn take_from_pool(pool: &mut HashMap<String, u64>, key: &str) -> bool {
 /// 它必须能被行级证明：每个 `<tr>` 行逐字节来自输入行池、行外"外壳"逐字节命中某个输入外壳
 /// （即除"把若干输入行按原字节拼进某个输入表"外，没有任何字节被改动）。
 pub fn check_table_bodies(before: &[&MineruItem], after: &[&MineruItem]) -> FidelityResult {
-    let bodies = |entries: &[&MineruItem]| -> Vec<String> {
-        entries
-            .iter()
-            .filter_map(|e| e.table_body().map(str::to_string))
-            .collect()
-    };
-
-    // 第一遍：整表逐字节撮合，被命中的输入表视为已消费
-    let mut input_pool: HashMap<String, u64> = HashMap::new();
-    for b in bodies(before) {
+    // 第一遍：整表逐字节撮合（零拷贝借用 &str），被命中的输入表视为已消费
+    let mut input_pool: HashMap<&str, u64> = HashMap::new();
+    for b in before.iter().filter_map(|e| e.table_body()) {
         *input_pool.entry(b).or_insert(0) += 1;
     }
-    let mut unmatched: Vec<String> = Vec::new();
-    for b in bodies(after) {
-        if !take_from_pool(&mut input_pool, &b) {
+    let mut unmatched: Vec<&str> = Vec::new();
+    for b in after.iter().filter_map(|e| e.table_body()) {
+        if !take_from_pool(&mut input_pool, b) {
             unmatched.push(b);
         }
     }
@@ -120,15 +118,16 @@ pub fn check_table_bodies(before: &[&MineruItem], after: &[&MineruItem]) -> Fide
 
     // 第二遍（mergeTable 产物）：行/外壳池只从【未被消费】的输入表构建——
     // 防止同一输入行被"整表命中"和"行级命中"双重消费
-    let mut row_pool: HashMap<String, u64> = HashMap::new();
+    let mut row_pool: HashMap<&str, u64> = HashMap::new();
     let mut shell_pool: HashMap<String, u64> = HashMap::new();
     for (body, n) in &input_pool {
-        for _ in 0..*n {
-            for row in table_rows(body) {
-                *row_pool.entry(row.to_string()).or_insert(0) += 1;
-            }
-            *shell_pool.entry(table_shell(body)).or_insert(0) += 1;
+        if *n == 0 {
+            continue;
         }
+        for row in table_rows(body) {
+            *row_pool.entry(row).or_insert(0) += *n;
+        }
+        *shell_pool.entry(table_shell(body)).or_insert(0) += *n;
     }
     for body in &unmatched {
         if !take_from_pool(&mut shell_pool, &table_shell(body)) {

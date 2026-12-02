@@ -477,41 +477,59 @@ type TokenSubs = Vec<(usize, char)>;
 /// 一处相邻换位（OGSTM vs OGSMT）→ 差异位生成定点候选，建议改成多数派字符。
 /// 返回 (unit, offset) → (建议字符, 注记)。
 fn latin_token_votes(units: &[Unit], stats: &FreqStats) -> HashMap<(usize, usize), (char, String)> {
-    // token 排序保证确定性输出
+    // token 排序并按长度分桶：保证确定性输出，同时避免对异长 ASCII token 反复分配 Vec<char>
     let mut sorted: Vec<(&str, u32)> = stats.tokens.iter().map(|(t, n)| (t.as_str(), *n)).collect();
     sorted.sort_unstable();
+    let mut by_len: HashMap<usize, Vec<(&str, u32)>> = HashMap::new();
+    for entry in sorted {
+        by_len.entry(entry.0.len()).or_default().push(entry);
+    }
 
     // 少数派 token → 各差异位的 (位置, 多数派字符) + 注记
     let mut corrections: HashMap<&str, (TokenSubs, String)> = HashMap::new();
-    for &(t, ct) in &sorted {
-        let tc: Vec<char> = t.chars().collect();
-        let mut best: Option<(&str, u32, TokenSubs)> = None;
-        for &(u, cu) in &sorted {
-            if u == t || cu < 4 || cu < 3 * ct {
-                continue;
-            }
-            let uc: Vec<char> = u.chars().collect();
-            if uc.len() != tc.len() {
-                continue;
-            }
-            let diffs: Vec<usize> = (0..tc.len()).filter(|&i| tc[i] != uc[i]).collect();
-            let subs: Option<TokenSubs> = match diffs.as_slice() {
-                [i] => Some(vec![(*i, uc[*i])]),
-                // 相邻换位：两处单字替换可恢复（每条仍是一换一）
-                [i, j] if *j == *i + 1 && tc[*i] == uc[*j] && tc[*j] == uc[*i] => {
-                    Some(vec![(*i, uc[*i]), (*j, uc[*j])])
+    for group in by_len.values() {
+        for &(t, ct) in group {
+            let tb = t.as_bytes();
+            let mut best: Option<(&str, u32, TokenSubs)> = None;
+            for &(u, cu) in group {
+                if u == t || cu < 4 || cu < 3 * ct {
+                    continue;
                 }
-                _ => None,
-            };
-            if let Some(subs) = subs
-                && best.as_ref().map(|(_, bc, _)| cu > *bc).unwrap_or(true)
-            {
-                best = Some((u, cu, subs));
+                let ub = u.as_bytes();
+                let mut diff_count = 0usize;
+                let mut d0 = 0usize;
+                let mut d1 = 0usize;
+                for i in 0..tb.len() {
+                    if tb[i] != ub[i] {
+                        match diff_count {
+                            0 => d0 = i,
+                            1 => d1 = i,
+                            _ => {
+                                diff_count = 3;
+                                break;
+                            }
+                        }
+                        diff_count += 1;
+                    }
+                }
+                let subs: Option<TokenSubs> = match diff_count {
+                    1 => Some(vec![(d0, ub[d0] as char)]),
+                    // 相邻换位：两处单字替换可恢复（每条仍是一换一）
+                    2 if d1 == d0 + 1 && tb[d0] == ub[d1] && tb[d1] == ub[d0] => {
+                        Some(vec![(d0, ub[d0] as char), (d1, ub[d1] as char)])
+                    }
+                    _ => None,
+                };
+                if let Some(subs) = subs
+                    && best.as_ref().map(|(_, bc, _)| cu > *bc).unwrap_or(true)
+                {
+                    best = Some((u, cu, subs));
+                }
             }
-        }
-        if let Some((u, cu, subs)) = best {
-            let note = format!("频率投票：全文「{u}」×{cu}、「{t}」×{ct}，疑为「{u}」的形误");
-            corrections.insert(t, (subs, note));
+            if let Some((u, cu, subs)) = best {
+                let note = format!("频率投票：全文「{u}」×{cu}、「{t}」×{ct}，疑为「{u}」的形误");
+                corrections.insert(t, (subs, note));
+            }
         }
     }
     if corrections.is_empty() {

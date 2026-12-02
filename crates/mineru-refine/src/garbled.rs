@@ -62,22 +62,25 @@ static CN_WORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 
 /// 对文本里长度 ≥2 的汉字段做正向最大匹配（4→3→2），
 /// 返回 (汉字段总字符数, 被词典词覆盖的字符数)。
+/// 仅记录 UTF-8 字节边界直接切片查表，避免内层循环反复分配 `String`。
 fn word_coverage<'a>(texts: impl Iterator<Item = &'a str>) -> (usize, usize) {
     let mut total = 0usize;
     let mut covered = 0usize;
-    let mut run: Vec<char> = Vec::new();
-    let mut consume = |run: &mut Vec<char>| {
-        if run.len() < 2 {
-            run.clear();
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut consume = |s: &str, offsets: &mut Vec<usize>, end: usize| {
+        let n = offsets.len();
+        if n < 2 {
+            offsets.clear();
             return;
         }
-        total += run.len();
+        total += n;
         let mut i = 0;
-        while i < run.len() {
+        while i < n {
             let mut matched = 0;
-            for len in (2..=4.min(run.len() - i)).rev() {
-                let w: String = run[i..i + len].iter().collect();
-                if CN_WORDS.contains(w.as_str()) {
+            for len in (2..=4.min(n - i)).rev() {
+                let b_start = offsets[i];
+                let b_end = if i + len == n { end } else { offsets[i + len] };
+                if CN_WORDS.contains(&s[b_start..b_end]) {
                     matched = len;
                     break;
                 }
@@ -89,17 +92,19 @@ fn word_coverage<'a>(texts: impl Iterator<Item = &'a str>) -> (usize, usize) {
                 i += 1;
             }
         }
-        run.clear();
+        offsets.clear();
     };
     for t in texts {
-        for c in t.chars() {
+        for (byte_idx, c) in t.char_indices() {
             if is_hanzi(c) {
-                run.push(c);
-            } else {
-                consume(&mut run);
+                offsets.push(byte_idx);
+            } else if !offsets.is_empty() {
+                consume(t, &mut offsets, byte_idx);
             }
         }
-        consume(&mut run);
+        if !offsets.is_empty() {
+            consume(t, &mut offsets, t.len());
+        }
     }
     (total, covered)
 }

@@ -727,6 +727,13 @@ fn contradicted_ids(calls: &[ToolCall]) -> HashSet<String> {
         .collect()
 }
 
+/// 外层单批次共享的只读探测快照（每批预计算一次白名单集，避免每个 op 反复扫描 worklist）。
+struct BatchSnap {
+    worklist: Vec<WorkItem>,
+    droppable: HashSet<String>,
+    droppable_captions: HashSet<String>,
+}
+
 /// 解析并落地一个变更 op（参数校验 → 防震荡 → promote 层级校正 → 保真闸 → 持锁原子替换）。
 /// 成功返回 Applied 并写审计日志；任何拒绝返回应回灌给 LLM 的反馈文本。
 #[allow(clippy::too_many_arguments)] // 单/组两条裁决路径的共用收口，参数即全部依赖
@@ -736,7 +743,7 @@ fn apply_op_call(
     kind_label: &str,
     log_id: &str,
     state: &Arc<Mutex<Vec<RefItem>>>,
-    worklist: &[WorkItem],
+    batch: &BatchSnap,
     ctx: &SuspectCtx,
     violation_count: &mut u64,
 ) -> Result<SuspectOutcome, String> {
@@ -744,8 +751,6 @@ fn apply_op_call(
     if let Some(banned) = ctx.guard.rejects(&op_call) {
         return Err(format!("被拒（{banned}）。请 dismiss 或换别的 op。"));
     }
-    let droppable = droppable_ids(worklist);
-    let droppable_captions = droppable_caption_ids(worklist);
     let mut items = state.lock().unwrap();
     if let OpCall::Promote { id, level } = &op_call
         && let Some(exp) = expected_heading_level(&items, id)
@@ -765,8 +770,8 @@ fn apply_op_call(
         &ApplyContext {
             next_id: &ctx.next_id,
             valid_pages: &ctx.valid_pages,
-            droppable_ids: Some(&droppable),
-            droppable_caption_ids: Some(&droppable_captions),
+            droppable_ids: Some(&batch.droppable),
+            droppable_caption_ids: Some(&batch.droppable_captions),
         },
     ) {
         ApplyResult::Ok {
@@ -966,21 +971,27 @@ pub async fn run_loop(
         let batch: Vec<Unit> = units.into_iter().take(batch_size).collect();
         iterations += batch.len() as u64;
 
-        let worklist = Arc::new(worklist);
+        let droppable = droppable_ids(&worklist);
+        let droppable_captions = droppable_caption_ids(&worklist);
+        let batch_snap = Arc::new(BatchSnap {
+            worklist,
+            droppable,
+            droppable_captions,
+        });
         let futures = batch
             .into_iter()
             .map(|unit| {
                 let state = state.clone();
-                let worklist = worklist.clone();
+                let batch_snap = batch_snap.clone();
                 let ctx = ctx.clone();
                 async move {
                     match unit {
                         Unit::Single(target) => {
-                            let outcome = handle_suspect(&target, &state, &worklist, &ctx).await;
+                            let outcome = handle_suspect(&target, &state, &batch_snap, &ctx).await;
                             vec![(target, outcome)]
                         }
                         Unit::Group(members) => {
-                            match handle_group(&members, &state, &worklist, &ctx).await {
+                            match handle_group(&members, &state, &batch_snap, &ctx).await {
                                 Ok(v) => v.into_iter().map(|(w, o)| (w, Ok(o))).collect(),
                                 // 整组 LLM 故障：全员搁置（与单疑点故障处理一致）
                                 Err(e) => members
@@ -1112,7 +1123,7 @@ static NEXT_ID_IN_EVIDENCE: LazyLock<Regex> =
 async fn try_vision_verdict(
     target: &WorkItem,
     state: &Arc<Mutex<Vec<RefItem>>>,
-    worklist: &[WorkItem],
+    batch: &BatchSnap,
     ctx: &SuspectCtx,
 ) -> SuspectOutcome {
     fn unavailable(detail: impl Into<String>) -> SuspectOutcome {
@@ -1183,7 +1194,6 @@ async fn try_vision_verdict(
         id_a: id_a.clone(),
         id_b: id_b.clone(),
     };
-    let droppable = droppable_ids(worklist);
     let mut items = state.lock().unwrap();
     let result = apply_op_checked(
         &items,
@@ -1191,7 +1201,7 @@ async fn try_vision_verdict(
         &ApplyContext {
             next_id: &ctx.next_id,
             valid_pages: &ctx.valid_pages,
-            droppable_ids: Some(&droppable),
+            droppable_ids: Some(&batch.droppable),
             droppable_caption_ids: None,
         },
     );
@@ -1266,13 +1276,14 @@ fn op_hint(kind: SuspectKind) -> &'static str {
 async fn handle_suspect(
     target: &WorkItem,
     state: &Arc<Mutex<Vec<RefItem>>>,
-    worklist: &[WorkItem],
+    batch: &BatchSnap,
     ctx: &SuspectCtx,
 ) -> Result<SuspectOutcome, LlmError> {
     // split_table 仅视觉裁决，此路不通就搁置——绝不落到文本路径
     if target.kind == SuspectKind::SplitTable {
-        return Ok(try_vision_verdict(target, state, worklist, ctx).await);
+        return Ok(try_vision_verdict(target, state, batch, ctx).await);
     }
+    let worklist = batch.worklist.as_slice();
 
     // 上下文前置：把裁决最可能需要的观察结果直接放进首条消息，省掉 1-2 轮观察往返。
     // 跨页疑点预载整页上下文（等价 peekPage），其余预载 ±2 邻居（等价 getItems）。
@@ -1455,7 +1466,7 @@ async fn handle_suspect(
                     target.kind.as_str(),
                     &target.item_id,
                     state,
-                    worklist,
+                    batch,
                     ctx,
                     &mut violation_count,
                 ) {
@@ -1492,9 +1503,10 @@ async fn handle_suspect(
 async fn handle_group(
     members: &[WorkItem],
     state: &Arc<Mutex<Vec<RefItem>>>,
-    worklist: &[WorkItem],
+    batch: &BatchSnap,
     ctx: &SuspectCtx,
 ) -> Result<Vec<(WorkItem, SuspectOutcome)>, LlmError> {
+    let worklist = batch.worklist.as_slice();
     let kind = members[0].kind;
     let kind_label = kind.as_str();
     let group_label = match kind {
@@ -1702,7 +1714,7 @@ async fn handle_group(
                     kind_label,
                     &log_id,
                     state,
-                    worklist,
+                    batch,
                     ctx,
                     &mut violation_count,
                 ) {
