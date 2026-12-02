@@ -253,11 +253,15 @@ pub(crate) fn http_client() -> reqwest::Client {
         // 并发竞争下另一线程先装好也是成功，Err 可忽略
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    reqwest::Client::new()
+    // 禁用自动 Referer：防止自定义网关发生跨源重定向时，把带 query 凭证的 base_url 泄露到 Referer 头。
+    reqwest::Client::builder()
+        .referer(false)
+        .build()
+        .expect("reqwest Client 构建失败")
 }
 
-fn retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
+pub(crate) fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
 async fn backoff(attempt: u32) {
@@ -430,10 +434,27 @@ impl QwenVlClient {
     }
 }
 
+/// 按文件头魔数识别图片 MIME 类型（PNG / JPEG / WebP / GIF），未知字节回退 `image/jpeg`。
+/// 避免把 PNG/WebP 截图硬标成 `image/jpeg` 导致 Anthropic / Gemini 等视觉接口报 400。
+pub(crate) fn detect_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        "image/jpeg"
+    }
+}
+
 fn data_url(img: &[u8]) -> String {
     use base64::Engine;
+    let mime = detect_image_mime(img);
     format!(
-        "data:image/jpeg;base64,{}",
+        "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(img)
     )
 }
@@ -1266,5 +1287,23 @@ mod tests {
             serde_json::from_value(json!(["c1", "function", ["drop", "{}"]])).unwrap();
         assert_eq!(tc.id, "c1");
         assert_eq!(tc.function.name, "drop");
+    }
+
+    #[test]
+    fn detect_image_mime_handles_common_formats() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00";
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0];
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        let gif87 = b"GIF87a\x01\x00";
+        let gif89 = b"GIF89a\x01\x00";
+        assert_eq!(detect_image_mime(png), "image/png");
+        assert_eq!(detect_image_mime(&jpg), "image/jpeg");
+        assert_eq!(detect_image_mime(webp), "image/webp");
+        assert_eq!(detect_image_mime(gif87), "image/gif");
+        assert_eq!(detect_image_mime(gif89), "image/gif");
+        assert_eq!(detect_image_mime(b""), "image/jpeg");
+        assert_eq!(detect_image_mime(b"RIFF\x00\x00\x00\x00WAVE"), "image/jpeg");
+        assert!(data_url(png).starts_with("data:image/png;base64,"));
+        assert!(data_url(webp).starts_with("data:image/webp;base64,"));
     }
 }

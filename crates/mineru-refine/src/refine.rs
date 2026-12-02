@@ -165,19 +165,6 @@ impl VisionClient for UnavailableVision {
 pub async fn refine(items: Vec<MineruItem>, opts: RefineOptions) -> RefineResult {
     let log: Logger = opts.log.clone().unwrap_or_else(default_logger);
 
-    // 注入 chat/vision 逃生口时禁用缓存：不透明后端无法派生模型身份，
-    // 否则相同 sha256、不同注入后端的两次调用会互相命中脏结果。
-    let key = if opts.chat.is_some() || opts.vision.is_some() {
-        None
-    } else {
-        opts.sha256.as_ref().map(|s| cache_key_for_opts(s, &opts))
-    };
-    if let Some(k) = &key
-        && let Some(hit) = CACHE.lock().unwrap().get(k)
-    {
-        return hit.clone();
-    }
-
     // fail-open 基准：输入的不可变快照
     let snapshot = items;
 
@@ -195,6 +182,39 @@ pub async fn refine(items: Vec<MineruItem>, opts: RefineOptions) -> RefineResult
             },
         }
     };
+
+    // 查缓存前先校验显式配置的模型参数：防止冷缓存 fail-open 拒绝的非法配置
+    //（如 Basic Auth userinfo 与显式 key 冲突）在热缓存下误命中合法配置的结果。
+    if opts.chat.is_none()
+        && let Some(rc) = opts
+            .model_config
+            .as_ref()
+            .and_then(|m| m.reasoning.as_ref())
+        && let Err(e) = rc.validate()
+    {
+        return fail_open(&e.to_string());
+    }
+    let has_vision_loader = opts.image_dir.is_some() || opts.load_image.is_some();
+    let vision_cfg_invalid = has_vision_loader
+        && opts.vision.is_none()
+        && opts
+            .model_config
+            .as_ref()
+            .and_then(|m| m.vision.as_ref())
+            .is_some_and(|vc| vc.validate().is_err());
+
+    // 注入 chat/vision 逃生口或本次会使用视觉且视觉配置非法时禁用缓存：
+    // 未传 image_dir/load_image 的纯文本调用不会构造视觉客户端，仍保持可缓存。
+    let key = if opts.chat.is_some() || opts.vision.is_some() || vision_cfg_invalid {
+        None
+    } else {
+        opts.sha256.as_ref().map(|s| cache_key_for_opts(s, &opts))
+    };
+    if let Some(k) = &key
+        && let Some(hit) = CACHE.lock().unwrap().get(k)
+    {
+        return hit.clone();
+    }
 
     let attempt = AssertUnwindSafe(refine_inner(&snapshot, &opts, &log))
         .catch_unwind()

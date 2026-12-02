@@ -20,6 +20,7 @@ futures.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+ring = "0.17"
 base64.workspace = true
 thiserror.workspace = true
 safe-json-repair.workspace = true
