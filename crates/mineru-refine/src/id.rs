@@ -40,6 +40,7 @@ pub fn assign_ids(items: &[MineruItem]) -> (Vec<RefItem>, IdGen) {
         .map(|item| RefItem {
             id: id_gen.next(),
             item: item.clone(),
+            merged_sources: Vec::new(),
         })
         .collect();
     (ref_items, id_gen)

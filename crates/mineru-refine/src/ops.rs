@@ -5,7 +5,8 @@
 use crate::id::{IdGen, must_index_of_id};
 use crate::invariant::{check_fidelity, is_js_whitespace, non_ws_len, table_rows};
 use crate::types::{
-    ExtractPosition, MineruItem, OpCall, RefItem, RemovedSpan, StripPattern, is_page_furniture,
+    ExtractPosition, MergedTableSource, MineruItem, OpCall, RefItem, RemovedSpan, StripPattern,
+    is_page_furniture,
 };
 use regex::Regex;
 use serde_json::{Value, json};
@@ -100,6 +101,7 @@ fn splice_merged(
     ia: usize,
     ib: usize,
     merged: MineruItem,
+    merged_sources: Vec<MergedTableSource>,
     between: Vec<RefItem>,
     next_id: &IdGen,
 ) -> Vec<RefItem> {
@@ -108,10 +110,23 @@ fn splice_merged(
     out.push(RefItem {
         id: next_id.next(),
         item: merged,
+        merged_sources,
     });
     out.extend(between);
     out.extend_from_slice(&items[ib + 1..]);
     out
+}
+
+fn table_sources_of(r: &RefItem) -> Vec<MergedTableSource> {
+    if !r.merged_sources.is_empty() {
+        r.merged_sources.clone()
+    } else {
+        vec![MergedTableSource {
+            img_path: r.item.img_path().unwrap_or("").to_string(),
+            page_idx: r.item.page_idx(),
+            bbox: r.item.0.get("bbox").cloned(),
+        }]
+    }
 }
 
 // ── merge(idA, idB)：两 text 块拼成一块（修跨页断句）。bbox=并集，page_idx 取首块。──
@@ -139,7 +154,7 @@ fn op_merge(items: &[RefItem], next_id: &IdGen, id_a: &str, id_b: &str) -> OpRes
     );
     union_bbox(&mut merged, a, b);
     Ok(OpOutcome {
-        items: splice_merged(items, ia, ib, merged, between, next_id),
+        items: splice_merged(items, ia, ib, merged, Vec::new(), between, next_id),
         removed_spans: vec![],
     })
 }
@@ -219,8 +234,10 @@ fn op_merge_table(items: &[RefItem], next_id: &IdGen, id_a: &str, id_b: &str) ->
         }
     }
     union_bbox(&mut merged, a, b);
+    let mut merged_sources = table_sources_of(&items[ia]);
+    merged_sources.extend(table_sources_of(&items[ib]));
     Ok(OpOutcome {
-        items: splice_merged(items, ia, ib, merged, between, next_id),
+        items: splice_merged(items, ia, ib, merged, merged_sources, between, next_id),
         removed_spans,
     })
 }
@@ -272,7 +289,7 @@ fn op_merge_list(
     merged.set("list_items", json!(merged_items));
     union_bbox(&mut merged, a, b);
     Ok(OpOutcome {
-        items: splice_merged(items, ia, ib, merged, between, next_id),
+        items: splice_merged(items, ia, ib, merged, Vec::new(), between, next_id),
         removed_spans: vec![],
     })
 }
@@ -314,10 +331,12 @@ fn op_split(items: &[RefItem], next_id: &IdGen, id: &str, offset: i64) -> OpResu
     out.push(RefItem {
         id: next_id.next(),
         item: head,
+        merged_sources: Vec::new(),
     }); // split 产两个新 ID
     out.push(RefItem {
         id: next_id.next(),
         item: tail,
+        merged_sources: Vec::new(),
     });
     out.extend_from_slice(&items[i + 1..]);
     Ok(OpOutcome {
@@ -338,6 +357,7 @@ fn op_demote(items: &[RefItem], id: &str) -> OpResult {
     out[i] = RefItem {
         id: id.to_string(),
         item,
+        merged_sources: items[i].merged_sources.clone(),
     };
     Ok(OpOutcome {
         items: out,
@@ -364,6 +384,7 @@ fn op_promote(items: &[RefItem], id: &str, level: i64) -> OpResult {
     out[i] = RefItem {
         id: id.to_string(),
         item,
+        merged_sources: items[i].merged_sources.clone(),
     };
     Ok(OpOutcome {
         items: out,
@@ -561,6 +582,7 @@ fn op_strip(items: &[RefItem], id: &str, pattern: StripPattern) -> OpResult {
     out[i] = RefItem {
         id: id.to_string(),
         item,
+        merged_sources: items[i].merged_sources.clone(),
     };
     Ok(OpOutcome {
         items: out,
@@ -607,6 +629,7 @@ fn op_delete_char(items: &[RefItem], id: &str, offset: i64) -> OpResult {
     out[i] = RefItem {
         id: id.to_string(),
         item,
+        merged_sources: items[i].merged_sources.clone(),
     };
     Ok(OpOutcome {
         items: out,
@@ -684,10 +707,12 @@ fn op_extract_caption(
     let table_item = RefItem {
         id: id.to_string(),
         item: table,
+        merged_sources: items[i].merged_sources.clone(),
     };
     let new_item = RefItem {
         id: next_id.next(),
         item: extracted,
+        merged_sources: Vec::new(),
     };
     match position {
         ExtractPosition::Before => {
@@ -752,6 +777,7 @@ fn op_drop_caption(
     out[i] = RefItem {
         id: id.to_string(),
         item: table,
+        merged_sources: items[i].merged_sources.clone(),
     };
     Ok(OpOutcome {
         items: out,

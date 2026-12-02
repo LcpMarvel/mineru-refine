@@ -75,11 +75,23 @@ impl MineruItem {
     }
 }
 
-/// 内部表示：item + 稳定 ID。ID 出口前剥除，绝不进输出 schema。
+/// 跨页合并表的原始单页来源记录（内部状态，出口剥除）。
+/// 用于在降级兜底时把跨页合并表无损拆回各页独立图片项（避免丢失后续页截图），
+/// 同时让视觉重转写层识别多页合并表并跳过单图转写。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergedTableSource {
+    pub img_path: String,
+    pub page_idx: Option<i64>,
+    pub bbox: Option<Value>,
+}
+
+/// 内部表示：item + 稳定 ID。ID 与 merged_sources 在出口前剥除，绝不进输出 schema。
 #[derive(Clone, Debug)]
 pub struct RefItem {
     pub id: String,
     pub item: MineruItem,
+    /// 经 mergeTable 合并而来的所有来源页（单页原始表为空）。
+    pub merged_sources: Vec<MergedTableSource>,
 }
 
 /// MinerU 已正确分类的"页面家具"：不是 quirk、不进 worklist；

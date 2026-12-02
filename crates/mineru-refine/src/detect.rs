@@ -866,6 +866,7 @@ pub fn detect_items(items: &[MineruItem]) -> Vec<WorkItem> {
         .map(|(i, item)| RefItem {
             id: format!("it_{:04}", i + 1),
             item: item.clone(),
+            merged_sources: Vec::new(),
         })
         .collect();
     detect(&refs)

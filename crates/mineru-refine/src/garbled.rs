@@ -347,6 +347,14 @@ pub async fn rewrite_garbled_tables(
             "重转写层：{} 词典覆盖率 {coverage:.2}（样本 {sample} 字）判为乱码表",
             r.id
         ));
+        if r.merged_sources.len() > 1 {
+            log(&format!(
+                "重转写层：{} 由 {} 页跨页合并而来，单图重转写无法覆盖全部来源页，搁置",
+                r.id,
+                r.merged_sources.len()
+            ));
+            continue;
+        }
         let Some(img_path) = r.item.img_path().filter(|p| !p.is_empty()) else {
             log(&format!(
                 "重转写层：{} 无 img_path，搁置（漏修不误修）",
@@ -583,20 +591,95 @@ pub struct DegradeOutcome {
 }
 
 /// 仍判废（词典覆盖率 < 阈值）且有 img_path 的表，整项降级为 image。
-pub fn degrade_garbled_tables(items: &mut [RefItem], log: &Logger) -> DegradeOutcome {
+/// 跨页合并表（`merged_sources.len() > 1`）仅在所有来源页都有非空 `img_path` 时才降级，
+/// 并按来源页展开为多张独立 `image` 项，避免静默丢失后续页截图。
+pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> DegradeOutcome {
     let mut outcome = DegradeOutcome::default();
-    for r in items.iter_mut() {
+    let old_items = std::mem::take(items);
+    let mut out_items: Vec<RefItem> = Vec::with_capacity(old_items.len());
+
+    for mut r in old_items {
         let Some(body) = r.item.table_body() else {
+            out_items.push(r);
             continue;
         };
         let Some((sample, coverage)) = detect_garbled_table(body) else {
+            out_items.push(r);
             continue;
         };
+
+        if r.merged_sources.len() > 1 {
+            if !r.merged_sources.iter().all(|s| !s.img_path.is_empty()) {
+                log(&format!(
+                    "降级层：{} 判废（覆盖率 {coverage:.2}）但由 {} 页合并而成且存在缺失 img_path 的来源页，避免丢页，保留",
+                    r.id,
+                    r.merged_sources.len()
+                ));
+                out_items.push(r);
+                continue;
+            }
+
+            let caption = r.item.0.get("table_caption").cloned();
+            let footnote = r.item.0.get("table_footnote").cloned();
+            let mut template = r.item.clone();
+            template.set("type", json!("image"));
+            template.remove("table_body");
+            template.remove("table_caption");
+            template.remove("table_footnote");
+            template.remove("page_idx");
+            template.remove("bbox");
+
+            let total = r.merged_sources.len();
+            for (idx, src) in r.merged_sources.iter().enumerate() {
+                let mut img_item = template.clone();
+                img_item.set("img_path", json!(src.img_path));
+                if let Some(page_idx) = src.page_idx {
+                    img_item.set("page_idx", json!(page_idx));
+                }
+                if let Some(bbox) = &src.bbox {
+                    img_item.set("bbox", bbox.clone());
+                }
+                if idx == 0
+                    && let Some(cap) = &caption
+                {
+                    img_item.set("image_caption", cap.clone());
+                }
+                if idx + 1 == total
+                    && let Some(fn_val) = &footnote
+                {
+                    img_item.set("image_footnote", fn_val.clone());
+                }
+                let id = if idx == 0 {
+                    r.id.clone()
+                } else {
+                    format!("{}_p{}", r.id, idx + 1)
+                };
+                out_items.push(RefItem {
+                    id,
+                    item: img_item,
+                    merged_sources: Vec::new(),
+                });
+            }
+
+            outcome.removed_spans.push(RemovedSpan {
+                item_id: r.id.clone(),
+                text: "[table]".into(),
+                reason: format!("garbled:degrade_to_image(coverage={coverage:.2},pages={total})"),
+            });
+            outcome.degraded += 1;
+            log(&format!(
+                "降级层：{} 词典覆盖率 {coverage:.2}（样本 {sample} 字），拆回 {total} 页独立图片",
+                r.id
+            ));
+            continue;
+        }
+
         if r.item.img_path().filter(|p| !p.is_empty()).is_none() {
             log(&format!(
                 "降级层：{} 判废（覆盖率 {coverage:.2}）但无 img_path，无图可降，保留",
                 r.id
             ));
+            out_items.push(r);
             continue;
         }
         r.item.set("type", json!("image"));
@@ -620,7 +703,10 @@ pub fn degrade_garbled_tables(items: &mut [RefItem], log: &Logger) -> DegradeOut
             "降级层：{} 词典覆盖率 {coverage:.2}（样本 {sample} 字）重转写未救回，降级为图片",
             r.id
         ));
+        out_items.push(r);
     }
+
+    *items = out_items;
     outcome
 }
 

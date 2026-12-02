@@ -474,4 +474,122 @@ mod degrade {
         );
         assert!(cache_key_for_opts("abc", &on).contains(":degrade-d1"));
     }
+
+    #[tokio::test]
+    async fn merged_garbled_table_expands_all_pages_on_degrade_and_skips_rewrite() {
+        use mineru_refine::garbled::rewrite_garbled_tables;
+        use mineru_refine::ops::{ApplyContext, ApplyResult, apply_op_checked};
+        use mineru_refine::types::OpCall;
+        use std::collections::HashSet;
+
+        let docs = items_of(json!([
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>代格</td><td>目择值</td><td>比校方式</td><td>数据来酒</td></tr><tr><td>数更来潭</td><td>楼心</td><td>道术率</td><td>系计数据</td></tr></table>",
+                "table_caption": ["表2 跨页乱码表"],
+                "img_path": "images/page1_tbl.jpg",
+                "page_idx": 0,
+                "bbox": [10, 500, 900, 950],
+            },
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>合格军</td><td>数更来潭</td><td>楼心</td><td>目择值</td></tr><tr><td>比校方式</td><td>数据来酒</td><td>道术率</td><td>代格</td></tr></table>",
+                "table_footnote": ["注：来自内部统计"],
+                "img_path": "images/page2_tbl.jpg",
+                "page_idx": 1,
+                "bbox": [10, 50, 900, 420],
+            },
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>代格</td><td>目择值</td><td>道术率</td><td>合格军</td></tr></table>",
+                "img_path": "images/page3_tbl.jpg",
+                "page_idx": 2,
+                "bbox": [10, 60, 900, 260],
+            },
+        ]));
+
+        let (ref_items, next_id) = assign_ids(&docs);
+        let valid_pages: HashSet<i64> = [0, 1, 2].into_iter().collect();
+        let ctx = ApplyContext {
+            next_id: &next_id,
+            droppable_ids: None,
+            droppable_caption_ids: None,
+            valid_pages: &valid_pages,
+        };
+
+        // 连续两次 mergeTable 合成 3 页跨页表
+        let ApplyResult::Ok {
+            items: merged_12, ..
+        } = apply_op_checked(
+            &ref_items,
+            &OpCall::MergeTable {
+                id_a: ref_items[0].id.clone(),
+                id_b: ref_items[1].id.clone(),
+            },
+            &ctx,
+        )
+        else {
+            panic!("首次 mergeTable 应成功");
+        };
+        let ApplyResult::Ok {
+            items: merged_123, ..
+        } = apply_op_checked(
+            &merged_12,
+            &OpCall::MergeTable {
+                id_a: merged_12[0].id.clone(),
+                id_b: merged_12[1].id.clone(),
+            },
+            &ctx,
+        )
+        else {
+            panic!("二次 mergeTable 应成功");
+        };
+        assert_eq!(merged_123.len(), 1);
+        assert_eq!(merged_123[0].merged_sources.len(), 3);
+
+        // 重转写层跳过多页合并表（绝不调用视觉模型）
+        let vision = Arc::new(FnTableVision::new(|_: &[u8], _: &str| {
+            panic!("多页合并表不应送单图视觉重转写")
+        }));
+        let log: Logger = Arc::new(|_| {});
+        let (mut after_rw, rw_out) =
+            rewrite_garbled_tables(merged_123.clone(), vision, loader_with_images(), 2, &log).await;
+        assert!(rw_out.fixes.is_empty());
+
+        // 降级层：所有来源页均有图 → 展开为 3 张独立 image，首图带 caption、尾图带 footnote
+        let deg = degrade_garbled_tables(&mut after_rw, &log);
+        assert_eq!(deg.degraded, 1);
+        assert_eq!(after_rw.len(), 3);
+        assert_eq!(after_rw[0].item.item_type(), "image");
+        assert_eq!(after_rw[0].item.img_path(), Some("images/page1_tbl.jpg"));
+        assert_eq!(after_rw[0].item.page_idx(), Some(0));
+        assert_eq!(
+            after_rw[0].item.str_array("image_caption").unwrap(),
+            vec!["表2 跨页乱码表"]
+        );
+        assert!(after_rw[0].item.0.get("image_footnote").is_none());
+
+        assert_eq!(after_rw[1].item.item_type(), "image");
+        assert_eq!(after_rw[1].item.img_path(), Some("images/page2_tbl.jpg"));
+        assert_eq!(after_rw[1].item.page_idx(), Some(1));
+        assert!(after_rw[1].item.0.get("image_caption").is_none());
+        assert!(after_rw[1].item.0.get("image_footnote").is_none());
+
+        assert_eq!(after_rw[2].item.item_type(), "image");
+        assert_eq!(after_rw[2].item.img_path(), Some("images/page3_tbl.jpg"));
+        assert_eq!(after_rw[2].item.page_idx(), Some(2));
+        assert!(after_rw[2].item.0.get("image_caption").is_none());
+        assert_eq!(
+            after_rw[2].item.str_array("image_footnote").unwrap(),
+            vec!["注：来自内部统计"]
+        );
+
+        // 若任一来源页缺 img_path → 拒绝降级以防静默丢页
+        let mut missing_page = merged_123;
+        missing_page[0].merged_sources[1].img_path.clear();
+        let deg_skip = degrade_garbled_tables(&mut missing_page, &log);
+        assert_eq!(deg_skip.degraded, 0);
+        assert_eq!(missing_page.len(), 1);
+        assert_eq!(missing_page[0].item.item_type(), "table");
+    }
 }
