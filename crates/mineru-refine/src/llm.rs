@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ── 消息 / 工具调用模型（OpenAI 兼容） ──
 
@@ -243,34 +243,120 @@ impl LoadImage for ImageDirLoader {
 // ── 共用重试 ──
 
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 120;
+const MAX_HTTP_TIMEOUT_SECS: u64 = 3600;
+const MAX_RETRY_AFTER_SECS: u64 = 30;
 
-/// reqwest 用 rustls-no-provider 编译（aws-lc 在 napi 交叉工具链下编不过），
-/// 构建 Client 前必须装好进程级 ring provider，否则 reqwest 直接 panic。
-/// genai 适配器（genai_llm.rs）经 `with_reqwest` 复用同一构造，避免 genai 自带
-/// rustls-tls 拉 aws-lc。
-pub(crate) fn http_client() -> reqwest::Client {
+fn parse_http_timeout_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.min(MAX_HTTP_TIMEOUT_SECS))
+        .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+}
+
+static SHARED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // 并发竞争下另一线程先装好也是成功，Err 可忽略
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
+    let timeout_secs = parse_http_timeout_secs(
+        std::env::var("MINERU_REFINE_HTTP_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    );
     // 禁用自动 Referer：防止自定义网关发生跨源重定向时，把带 query 凭证的 base_url 泄露到 Referer 头。
+    // 默认 connect_timeout=10s + timeout=120s（可通过 MINERU_REFINE_HTTP_TIMEOUT_SECS 覆盖），防止上游挂死拖垮批处理。
     reqwest::Client::builder()
         .referer(false)
+        .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .expect("reqwest Client 构建失败")
+});
+
+/// reqwest 用 rustls-no-provider 编译（aws-lc 在 napi 交叉工具链下编不过），
+/// 构建 Client 前必须装好进程级 ring provider，否则 reqwest 直接 panic。
+/// 全局单例复用连接池与 TLS 会话缓存（`Client::clone()` 仅增量 Arc 引用计数）；
+/// genai 适配器（genai_llm.rs）经 `with_reqwest` 共享同一连接池。
+pub(crate) fn http_client() -> reqwest::Client {
+    SHARED_HTTP_CLIENT.clone()
 }
 
 pub(crate) fn retryable_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
-async fn backoff(attempt: u32) {
-    tokio::time::sleep(Duration::from_millis(attempt as u64 * 1500)).await;
+/// 解析 HTTP `Retry-After` 头中的整数秒数（封顶 30 秒，避免上游返回极大值导致任务卡死）。
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let val = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = val.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
+}
+
+fn jitter_ms() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos % 400
+}
+
+async fn backoff(attempt: u32, retry_after: Option<Duration>) {
+    let base_ms = attempt as u64 * 1500 + jitter_ms();
+    let delay = match retry_after {
+        Some(ra) => ra.max(Duration::from_millis(base_ms.min(500))),
+        None => Duration::from_millis(base_ms),
+    };
+    tokio::time::sleep(delay).await;
 }
 
 /// 瞬态重试补偿：genai 适配器（genai_llm.rs）复用同一退避节奏。
 pub(crate) async fn retry_backoff(attempt: u32) {
-    backoff(attempt).await;
+    backoff(attempt, None).await;
+}
+
+/// 归一化 OpenAI 兼容 `base_url` 并拼接 `chat/completions`（兼容带/不带尾斜杠与 query 参数）。
+fn chat_completions_endpoint(raw_base: &str) -> Result<(reqwest::Url, bool), LlmError> {
+    let trimmed = raw_base.trim();
+    let mut parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| LlmError(format!("base_url 不是合法 URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(LlmError("base_url 必须是带主机的 http/https URL".into()));
+    }
+    let has_creds =
+        parsed.query().is_some() || !parsed.username().is_empty() || parsed.password().is_some();
+    parsed.set_fragment(None);
+    if !parsed.path().ends_with('/') {
+        let p = format!("{}/", parsed.path());
+        parsed.set_path(&p);
+    }
+    let query = parsed.query().map(str::to_owned);
+    let mut full = parsed
+        .join("chat/completions")
+        .map_err(|e| LlmError(format!("拼接 chat/completions 路径失败: {e}")))?;
+    full.set_query(query.as_deref());
+    Ok((full, has_creds))
+}
+
+fn sanitize_reqwest_err(err: reqwest::Error) -> String {
+    let safe_url = err.url().map(|u| {
+        let mut s = u.clone();
+        let _ = s.set_username("");
+        let _ = s.set_password(None);
+        s.set_query(None);
+        s.set_fragment(None);
+        s.to_string()
+    });
+    let stripped = err.without_url();
+    match safe_url {
+        Some(u) => format!("{stripped} (url: {u})"),
+        None => stripped.to_string(),
+    }
 }
 
 // ── DeepSeek 裸 API 客户端 ──
@@ -288,7 +374,8 @@ pub fn effective_deepseek_model() -> String {
 
 pub struct DeepSeekClient {
     key: String,
-    base_url: String,
+    endpoint: reqwest::Url,
+    redact_error_body: bool,
     model: String,
     http: reqwest::Client,
 }
@@ -305,10 +392,17 @@ impl DeepSeekClient {
                     "DEEPSEEK_APIKEY / RAGENT_DEEPSEEK_APIKEY 均未设置 — 在 .env 里填一个".into(),
                 )
             })?;
+        let raw_base = std::env::var("DEEPSEEK_BASE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEEPSEEK_DEFAULT_BASE_URL.into());
+        let (endpoint, redact_error_body) = chat_completions_endpoint(&raw_base)
+            .map_err(|e| LlmError(format!("DEEPSEEK_BASE_URL 非法: {e}")))?;
         Ok(Arc::new(Self {
             key,
-            base_url: std::env::var("DEEPSEEK_BASE_URL")
-                .unwrap_or_else(|_| DEEPSEEK_DEFAULT_BASE_URL.into()),
+            endpoint,
+            redact_error_body,
             model: effective_deepseek_model(),
             http: http_client(),
         }))
@@ -345,13 +439,14 @@ impl ChatClient for DeepSeekClient {
 
         // 瞬态失败重试：并发跑 loop 时偶发 socket 断开 / 429 / 5xx，重试兜掉；4xx 业务错误立刻抛。
         let mut last_err: Option<LlmError> = None;
+        let mut next_retry_after: Option<Duration> = None;
         for attempt in 1..=MAX_ATTEMPTS {
             if attempt > 1 {
-                backoff(attempt).await;
+                backoff(attempt, next_retry_after.take()).await;
             }
             let res = match self
                 .http
-                .post(format!("{}/chat/completions", self.base_url))
+                .post(self.endpoint.clone())
                 .bearer_auth(&self.key)
                 .json(&body)
                 .send()
@@ -360,7 +455,8 @@ impl ChatClient for DeepSeekClient {
                 Ok(r) => r,
                 Err(e) => {
                     last_err = Some(LlmError(format!(
-                        "DeepSeek 网络错误（第 {attempt}/{MAX_ATTEMPTS} 次）: {e}"
+                        "DeepSeek 网络错误（第 {attempt}/{MAX_ATTEMPTS} 次）: {}",
+                        sanitize_reqwest_err(e)
                     )));
                     continue;
                 }
@@ -368,8 +464,14 @@ impl ChatClient for DeepSeekClient {
 
             let status = res.status().as_u16();
             if !res.status().is_success() {
-                let text = res.text().await.unwrap_or_default();
+                let retry_after = parse_retry_after(res.headers());
+                let text = if self.redact_error_body {
+                    "(response details redacted)".to_string()
+                } else {
+                    res.text().await.unwrap_or_default()
+                };
                 if retryable_status(status) {
+                    next_retry_after = retry_after;
                     last_err = Some(LlmError(format!(
                         "DeepSeek HTTP {status}（第 {attempt}/{MAX_ATTEMPTS} 次）: {}",
                         text.chars().take(300).collect::<String>()
@@ -379,10 +481,12 @@ impl ChatClient for DeepSeekClient {
                 return Err(LlmError(format!("DeepSeek HTTP {status}: {text}")));
             }
 
-            let json: ChatResponse = res
-                .json()
-                .await
-                .map_err(|e| LlmError(format!("DeepSeek 响应解析失败: {e}")))?;
+            let json: ChatResponse = res.json().await.map_err(|e| {
+                LlmError(format!(
+                    "DeepSeek 响应解析失败: {}",
+                    sanitize_reqwest_err(e)
+                ))
+            })?;
             let Some(choice) = json.choices.into_iter().next() else {
                 return Err(LlmError("DeepSeek 无 choices".into()));
             };
@@ -414,7 +518,8 @@ pub(crate) const QWEN_PROMPT: &str = "图1是 PDF 某页末尾的表格，图2�
 
 pub struct QwenVlClient {
     key: String,
-    base_url: String,
+    endpoint: reqwest::Url,
+    redact_error_body: bool,
     model: String,
     http: reqwest::Client,
 }
@@ -424,10 +529,17 @@ impl QwenVlClient {
     pub fn from_env() -> Result<Arc<Self>, LlmError> {
         let key = std::env::var("QWEN_APIKEY")
             .map_err(|_| LlmError("QWEN_APIKEY 未设置 — 在 .env 里填（视觉裁决需要）".into()))?;
+        let raw_base = std::env::var("QWEN_BASE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| QWEN_DEFAULT_BASE_URL.into());
+        let (endpoint, redact_error_body) = chat_completions_endpoint(&raw_base)
+            .map_err(|e| LlmError(format!("QWEN_BASE_URL 非法: {e}")))?;
         Ok(Arc::new(Self {
             key,
-            base_url: std::env::var("QWEN_BASE_URL")
-                .unwrap_or_else(|_| QWEN_DEFAULT_BASE_URL.into()),
+            endpoint,
+            redact_error_body,
             model: std::env::var("QWEN_VISION_MODEL").unwrap_or_else(|_| QWEN_DEFAULT_MODEL.into()),
             http: http_client(),
         }))
@@ -463,13 +575,14 @@ impl QwenVlClient {
     /// 共用 POST + 瞬态重试：返回 (回复正文文本, usage)。
     async fn post_with_retry(&self, body: &Value) -> Result<(String, Usage), LlmError> {
         let mut last_err: Option<LlmError> = None;
+        let mut next_retry_after: Option<Duration> = None;
         for attempt in 1..=MAX_ATTEMPTS {
             if attempt > 1 {
-                backoff(attempt).await;
+                backoff(attempt, next_retry_after.take()).await;
             }
             let res = match self
                 .http
-                .post(format!("{}/chat/completions", self.base_url))
+                .post(self.endpoint.clone())
                 .bearer_auth(&self.key)
                 .json(body)
                 .send()
@@ -478,7 +591,8 @@ impl QwenVlClient {
                 Ok(r) => r,
                 Err(e) => {
                     last_err = Some(LlmError(format!(
-                        "Qwen-VL 网络错误（第 {attempt}/{MAX_ATTEMPTS} 次）: {e}"
+                        "Qwen-VL 网络错误（第 {attempt}/{MAX_ATTEMPTS} 次）: {}",
+                        sanitize_reqwest_err(e)
                     )));
                     continue;
                 }
@@ -486,8 +600,14 @@ impl QwenVlClient {
 
             let status = res.status().as_u16();
             if !res.status().is_success() {
-                let text = res.text().await.unwrap_or_default();
+                let retry_after = parse_retry_after(res.headers());
+                let text = if self.redact_error_body {
+                    "(response details redacted)".to_string()
+                } else {
+                    res.text().await.unwrap_or_default()
+                };
                 if retryable_status(status) {
+                    next_retry_after = retry_after;
                     last_err = Some(LlmError(format!(
                         "Qwen-VL HTTP {status}（第 {attempt}/{MAX_ATTEMPTS} 次）: {}",
                         text.chars().take(300).collect::<String>()
@@ -500,10 +620,9 @@ impl QwenVlClient {
                 )));
             }
 
-            let json: Value = res
-                .json()
-                .await
-                .map_err(|e| LlmError(format!("Qwen-VL 响应解析失败: {e}")))?;
+            let json: Value = res.json().await.map_err(|e| {
+                LlmError(format!("Qwen-VL 响应解析失败: {}", sanitize_reqwest_err(e)))
+            })?;
             let content = json
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
@@ -1305,5 +1424,59 @@ mod tests {
         assert_eq!(detect_image_mime(b"RIFF\x00\x00\x00\x00WAVE"), "image/jpeg");
         assert!(data_url(png).starts_with("data:image/png;base64,"));
         assert!(data_url(webp).starts_with("data:image/webp;base64,"));
+    }
+
+    #[test]
+    fn http_timeout_retry_after_and_base_url_normalization() {
+        assert_eq!(parse_http_timeout_secs(None), DEFAULT_HTTP_TIMEOUT_SECS);
+        assert_eq!(
+            parse_http_timeout_secs(Some("0")),
+            DEFAULT_HTTP_TIMEOUT_SECS
+        );
+        assert_eq!(
+            parse_http_timeout_secs(Some("abc")),
+            DEFAULT_HTTP_TIMEOUT_SECS
+        );
+        assert_eq!(parse_http_timeout_secs(Some("45")), 45);
+        assert_eq!(
+            parse_http_timeout_secs(Some("99999")),
+            MAX_HTTP_TIMEOUT_SECS
+        );
+
+        let (u1, c1) = chat_completions_endpoint("https://api.deepseek.com").unwrap();
+        assert_eq!(u1.as_str(), "https://api.deepseek.com/chat/completions");
+        assert!(!c1);
+        let (u2, _) = chat_completions_endpoint("https://api.deepseek.com/").unwrap();
+        assert_eq!(u2.as_str(), "https://api.deepseek.com/chat/completions");
+        let (u3, _) =
+            chat_completions_endpoint("https://dashscope.aliyuncs.com/compatible-mode/v1").unwrap();
+        assert_eq!(
+            u3.as_str(),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        );
+        let (u4, c4) =
+            chat_completions_endpoint(" https://gw.example/v1/?api-version=2024-06-01 ").unwrap();
+        assert_eq!(
+            u4.as_str(),
+            "https://gw.example/v1/chat/completions?api-version=2024-06-01"
+        );
+        assert!(c4);
+        assert!(chat_completions_endpoint("ftp://example.com/v1").is_err());
+        assert!(chat_completions_endpoint("not-a-url").is_err());
+
+        let mut h = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after(&h), None);
+        h.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(5)));
+        h.insert(reqwest::header::RETRY_AFTER, "120".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&h),
+            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
+        );
+        h.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after(&h), None);
     }
 }
