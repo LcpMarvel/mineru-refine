@@ -3,6 +3,7 @@
 // 避免多份副本各自漂移（如 `(?i)<t[dh]` 误匹配 `<thead>`、盲扫 `<` 吞掉 `误差 < 5%`）。
 
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// `<tr>…</tr>` 表格行正则（排除 `<track>` 等前缀碰撞；MinerU 表格不嵌套）。
@@ -136,10 +137,11 @@ fn is_pcen_non_ascii(c: char) -> bool {
     )
 }
 
-/// HTML5 自定义元素（须含 `-`）额外允许的标签名字符：`_`、`.` 及 PCEN 合法的 Unicode 字母/数字/组合标记/连接符/破折号/中点
+/// HTML5 自定义元素（须含 `-`）额外允许的标签名字符：`_`、`.`、Unicode 连接控制符（`U+200C`/`U+200D`）
+/// 及 PCEN 合法的 Unicode 字母/数字/组合标记/连接符/破折号/中点
 /// （同时排除 `，`、`。`、`…` 等正文标点，避免把 `x<a-b，c>0` 或无连字符的 `x<y_1>0` 误判为标签）。
 fn is_custom_tag_name_char(c: char) -> bool {
-    matches!(c, '_' | '.')
+    matches!(c, '_' | '.' | '\u{200C}' | '\u{200D}')
         || (!c.is_ascii() && is_pcen_non_ascii(c) && is_bare_data_attr_suffix_char(c))
 }
 
@@ -215,7 +217,8 @@ enum TagState {
     AttrName(usize),
     /// `(attr_start, attr_end)`
     AfterAttrName(usize, usize),
-    BeforeAttrValue,
+    /// `attr_is_valid_bare`：记录 `=` 前的属性名是否通过裸属性合法性校验（防止 `<td data-…=>` 误触发表格缺值容错）
+    BeforeAttrValue(bool),
     UnquotedValue,
     /// `(quote_char, quote_open_idx)`
     QuotedValue(char, usize),
@@ -346,7 +349,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     continue;
                 }
                 if c == '=' {
-                    state = TagState::BeforeAttrValue;
+                    state = TagState::BeforeAttrValue(is_valid_bare_attr(&chars[attr_start..j]));
                     continue;
                 }
                 if c == '>' {
@@ -367,7 +370,8 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
             }
             TagState::AfterAttrName(attr_start, attr_end) => {
                 if c == '=' {
-                    state = TagState::BeforeAttrValue;
+                    state =
+                        TagState::BeforeAttrValue(is_valid_bare_attr(&chars[attr_start..attr_end]));
                     continue;
                 }
                 if is_html_whitespace(c) {
@@ -389,7 +393,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                 }
                 return None;
             }
-            TagState::BeforeAttrValue => {
+            TagState::BeforeAttrValue(attr_is_valid_bare) => {
                 if is_html_whitespace(c) {
                     continue;
                 }
@@ -412,8 +416,8 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                 }
                 if c == '>' {
                     // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`），避免丢掉单元格边界；
-                    // 非表格标签仍拒绝，防止把正文里的 `x<y a=>z` 误吞成标签。
-                    return is_table_tag.then_some(j);
+                    // 仅放行属性名本身合法的表格标签，拦住正文占位符 `<td data-…=>` 与非表格 `x<y a=>z`。
+                    return (is_table_tag && attr_is_valid_bare).then_some(j);
                 }
                 state = TagState::UnquotedValue;
             }
@@ -481,8 +485,12 @@ fn parse_tag_meta(chars: &[char], open: usize, close: usize) -> (String, bool) {
     (name, self_closing)
 }
 
-/// 将表格 HTML 的字符切片切分为 `Tag` 与 `Text` token 序列（不 panic，畸形 HTML 容错且线性时间）。
-pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
+fn is_custom_element_tag_name(name: &str) -> bool {
+    let base = name.strip_prefix('/').unwrap_or(name);
+    base.contains('-')
+}
+
+fn scan_html_tokens_raw(chars: &[char], rejected_opens: &HashSet<usize>) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
     let mut i = 0usize;
     let mut text_start: Option<usize> = None;
@@ -490,6 +498,7 @@ pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
 
     while i < chars.len() {
         if chars[i] == '<'
+            && !rejected_opens.contains(&i)
             && let Some(close) = find_html_tag_end_with_hint(chars, i, &mut hint)
         {
             if let Some(start) = text_start.take() {
@@ -517,6 +526,137 @@ pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
         });
     }
     tokens
+}
+
+/// 找出未成对闭合（且非自闭合）的含连字符自定义标签：
+/// HTML5 自定义元素不是 void 元素，合法用法必成对闭合（`<ocr-note_v2>…</ocr-note_v2>`）或自闭合（`<ocr-note_v2/>`）；
+/// 孤立的 `x<y_1-2>0`、`x<y-2>0` 则是含减号的正文比较式，应退回文本。
+fn find_unmatched_custom_tag_indices(tokens: &[HtmlToken]) -> Vec<usize> {
+    if !tokens.iter().any(|t| {
+        matches!(
+            t,
+            HtmlToken::Tag {
+                name,
+                self_closing: false,
+                ..
+            } if is_custom_element_tag_name(name)
+        )
+    }) {
+        return Vec::new();
+    }
+    let mut cell_epoch: usize = 0;
+    let mut scope: Option<usize> = None;
+    let mut stacks: HashMap<(&str, Option<usize>), Vec<usize>> = HashMap::new();
+    let mut matched = vec![false; tokens.len()];
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let HtmlToken::Tag {
+            name, self_closing, ..
+        } = tok
+        else {
+            continue;
+        };
+        match name.as_str() {
+            "td" | "th" => {
+                if !self_closing {
+                    cell_epoch += 1;
+                    scope = Some(cell_epoch);
+                } else {
+                    scope = None;
+                }
+                continue;
+            }
+            "tr" | "/td" | "/th" | "/tr" | "/table" | "/tbody" | "/thead" => {
+                scope = None;
+                continue;
+            }
+            _ => {}
+        }
+        if !is_custom_element_tag_name(name) {
+            continue;
+        }
+        if *self_closing {
+            matched[idx] = true;
+            continue;
+        }
+        if let Some(base) = name.strip_prefix('/') {
+            if let Some(open_idx) = stacks.get_mut(&(base, scope)).and_then(Vec::pop) {
+                matched[open_idx] = true;
+                matched[idx] = true;
+            }
+        } else {
+            stacks.entry((name.as_str(), scope)).or_default().push(idx);
+        }
+    }
+
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, tok)| {
+            matches!(
+                tok,
+                HtmlToken::Tag { name, .. } if is_custom_element_tag_name(name) && !matched[idx]
+            )
+            .then_some(idx)
+        })
+        .collect()
+}
+
+fn downgrade_tokens_to_text(tokens: Vec<HtmlToken>, unmatched: &[usize]) -> Vec<HtmlToken> {
+    let mut is_unmatched = vec![false; tokens.len()];
+    for &idx in unmatched {
+        is_unmatched[idx] = true;
+    }
+    let mut out: Vec<HtmlToken> = Vec::with_capacity(tokens.len());
+    for (idx, tok) in tokens.into_iter().enumerate() {
+        let tok = if is_unmatched[idx] {
+            match tok {
+                HtmlToken::Tag { open, close, .. } => HtmlToken::Text {
+                    start: open,
+                    end: close + 1,
+                },
+                other => other,
+            }
+        } else {
+            tok
+        };
+        if let (Some(HtmlToken::Text { end: prev_end, .. }), HtmlToken::Text { start, end }) =
+            (out.last_mut(), &tok)
+            && *prev_end == *start
+        {
+            *prev_end = *end;
+            continue;
+        }
+        out.push(tok);
+    }
+    out
+}
+
+/// 将表格 HTML 的字符切片切分为 `Tag` 与 `Text` token 序列（不 panic，畸形 HTML 容错且线性时间）。
+pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
+    let mut rejected_opens = HashSet::new();
+    for pass in 0..4 {
+        let tokens = scan_html_tokens_raw(chars, &rejected_opens);
+        let unmatched = find_unmatched_custom_tag_indices(&tokens);
+        if unmatched.is_empty() {
+            return tokens;
+        }
+        let any_contains_lt = unmatched.iter().any(|&idx| {
+            matches!(
+                tokens[idx],
+                HtmlToken::Tag { open, close, .. } if chars[open + 1..close].contains(&'<')
+            )
+        });
+        if !any_contains_lt || pass == 3 {
+            return downgrade_tokens_to_text(tokens, &unmatched);
+        }
+        for &idx in &unmatched {
+            if let HtmlToken::Tag { open, .. } = tokens[idx] {
+                rejected_opens.insert(open);
+            }
+        }
+    }
+    unreachable!()
 }
 
 #[cfg(test)]
@@ -716,16 +856,20 @@ mod tests {
     #[test]
     fn scan_html_tokens_handles_html_whitespace_custom_elements_and_empty_table_attr() {
         // 1) 无引号属性值内含 NBSP（\u{00A0}）按 HTML5 属于值本身，不得被拆成非法裸属性
-        // 2) 合法 HTML5 自定义元素（含 `-` 与 `_`/`.`/Unicode，如 `ocr-note_v2`、`ocr-note.v2`、`ocr-注`）须识别为标签；
-        //    无连字符的数学变量比较式（如 `x<y_1>0`、`x<y.z>0`）与含中文逗号的 `x<a-b，c>0` 仍保留为文本
-        // 3) 畸形表格标签缺失属性值（`<td rowspan=>`、`<th colspan= >`）保留单元格边界
+        // 2) 成对/自闭合的合法 HTML5 自定义元素（含 `-` 与 `_`/`.`/Unicode/ZWNJ，如 `ocr-note_v2`、`ocr-note.v2`、`ocr-注`、`ocr-می‌رود`）须识别为标签；
+        //    无连字符比较式（`x<y_1>0`、`x<y.z>0`）、含减号未成对比较式（`x<y_1-2>0`、`x<y-2>0`）与含中文逗号的 `x<a-b，c>0` 仍保留为文本
+        // 3) 合法属性名缺失值的畸形表格标签（`<td rowspan=>`、`<th colspan= >`）保留单元格边界；
+        //    占位符缺值形态（`Use <td data-…=> for metadata`）仍拦住不建幽灵单元格
         let html = "<table><tr>\
             <td title=费率\u{00A0}5%>甲</td>\
-            <td><ocr-note_v2 class=\"a\">注1</ocr-note_v2><ocr-note.v2>注2</ocr-note.v2><ocr-注>注3</ocr-注></td>\
+            <td><ocr-note_v2 class=\"a\">注1</ocr-note_v2><ocr-note.v2>注2</ocr-note.v2><ocr-注>注3</ocr-注><ocr-می\u{200C}رود>波斯</ocr-می\u{200C}رود></td>\
             <td rowspan=>缺值单元格</td>\
             <th colspan= >缺值表头</th>\
+            <td>Use <td data-…=> for metadata</td>\
             <td>x<y_1>0</td>\
             <td>x<y.z>0</td>\
+            <td>x<y_1-2>0</td>\
+            <td>x<y-2>0</td>\
             <td>x<a-b，c>0</td>\
             </tr></table>";
         let chars: Vec<char> = html.chars().collect();
@@ -739,7 +883,7 @@ mod tests {
             .iter()
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "th"))
             .count();
-        assert_eq!(td_opens, 6);
+        assert_eq!(td_opens, 9);
         assert_eq!(th_opens, 1);
 
         for expected_tag in [
@@ -749,6 +893,8 @@ mod tests {
             "/ocr-note.v2",
             "ocr-注",
             "/ocr-注",
+            "ocr-می\u{200C}رود",
+            "/ocr-می\u{200C}رود",
         ] {
             assert!(
                 tokens
@@ -772,10 +918,14 @@ mod tests {
                 "注1",
                 "注2",
                 "注3",
+                "波斯",
                 "缺值单元格",
                 "缺值表头",
+                "Use <td data-…=> for metadata",
                 "x<y_1>0",
                 "x<y.z>0",
+                "x<y_1-2>0",
+                "x<y-2>0",
                 "x<a-b，c>0",
             ]
         );
