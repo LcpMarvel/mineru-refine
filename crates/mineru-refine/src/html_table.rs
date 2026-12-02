@@ -238,13 +238,22 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
         && attr.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 闭合标签上的残留属性校验：按 HTML5 容错放行任意可恢复属性名（如 `</td 隐藏 title="<td>">`、`</td -label title="<td>">`），
-/// 仅拦截明显占位符形态（未通过后缀校验的 `data-*` 如 `</td data-…>`/`</td data-···>` 或含省略号 `…`/`⋯`/`︙`/`⋮`）。
+/// 闭合标签上的残留属性校验：按 HTML5 容错放行任意可恢复属性名（如 `</td 隐藏 title="<td>">`、`</td -label title="<td>">`、`</td _>`），
+/// 仅拦截明显占位符形态（含 `…`/`⋯`/`︙`/`⋮`/`..` 省略号、纯标点无字母数字、或未通过后缀校验的 `data-*` 如 `</td data-…>`/`</td data-···>`）。
 fn is_valid_closing_attr(attr: &[char]) -> bool {
-    if has_data_prefix(attr) {
-        return is_valid_bare_attr(attr);
+    if attr.is_empty()
+        || attr.iter().any(|&c| matches!(c, '…' | '⋯' | '︙' | '⋮'))
+        || attr.windows(2).any(|w| w == ['.', '.'])
+    {
+        return false;
     }
-    !attr.is_empty() && !attr.iter().any(|&c| matches!(c, '…' | '⋯' | '︙' | '⋮'))
+    if is_valid_bare_attr(attr) {
+        return true;
+    }
+    if has_data_prefix(attr) {
+        return false;
+    }
+    attr.iter().any(|c| c.is_alphanumeric())
 }
 
 /// HTML5 表格单元格与行组作用域追踪器（供 `garbled`、`confusion` 与自定义标签配对统一复用）。
@@ -1133,7 +1142,7 @@ mod tests {
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td>A</td 隐藏 title=\"<td>\"><td>B</td -label title=\"<td>\">\
-            <td>Use </td data-…> and </td data-…=> literally</td>\
+            <td>Use </td data-…>, </td data-…=> and </td ...> literally</td>\
             <td>P</ocr-note title=\"<span data-code='CE0'>\">Q</td>\
             <td style=font-family:'Arial'>字面引号值</td>\
             <td>C<td -label=O'Reilly's>省略闭合格</td>\
@@ -1182,7 +1191,7 @@ mod tests {
                 "波斯数据属性",
                 "A",
                 "B",
-                "Use </td data-…> and </td data-…=> literally",
+                "Use </td data-…>, </td data-…=> and </td ...> literally",
                 "P",
                 "Q",
                 "字面引号值",
