@@ -3,7 +3,7 @@
 // 避免多份副本各自漂移（如 `(?i)<t[dh]` 误匹配 `<thead>`、盲扫 `<` 吞掉 `误差 < 5%`）。
 
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// `<tr>…</tr>` 表格行正则（排除 `<track>` 等前缀碰撞；MinerU 表格不嵌套）。
@@ -70,7 +70,8 @@ pub(crate) enum HtmlToken {
     Text { start: usize, end: usize },
 }
 
-/// 扫描提示：按精确字符偏移记录已知无法闭合的边界，保证畸形 HTML 保持 O(N) 线性时间，
+/// 扫描提示：按精确字符偏移记录已知无法闭合的边界，并记忆已失败的 `(AttrName起始下标, is_table_tag)` 状态，
+/// 保证任意畸形 HTML（含重复引号交错片段 `<td a=' " x=n' b=" `）保持严格 O(N) 线性时间，
 /// 且绝不误伤偏移之前仍可能存在的合法标签（如 `<td>x<a title="</td><td>y</td>"` 里的后续 `</td>`/`<td>`）。
 #[derive(Default)]
 struct ScanHint {
@@ -78,6 +79,8 @@ struct ScanHint {
     no_gt_from: Option<usize>,
     no_double_quote_from: Option<usize>,
     no_single_quote_from: Option<usize>,
+    /// 已证明无法闭合的属性起始状态 `(attr_start_idx, is_table_tag)`，避免跨候选重复回扫同一畸形后缀
+    failed_attr_start: HashSet<(usize, bool)>,
 }
 
 impl ScanHint {
@@ -334,8 +337,8 @@ impl TableCellTracker {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TagState {
     TagName,
-    /// `seen_slash`：标记是否已遇到尾随 `/`（兼容 `<br/>` 与可恢复的畸形闭合 `</td/>` / `</td />`）
-    ClosingSpace(bool),
+    /// 已遇到尾随 `/` 后仅允许空白与 `>`（兼容 `<br/>` 与可恢复的畸形闭合 `</td/>` / `</td />`）
+    ClosingSpace,
     AttrSpace,
     /// `(attr_start)`
     AttrName(usize),
@@ -351,7 +354,8 @@ enum TagState {
 /// 判断 `chars[open] == '<'` 是否真正开启一个合法 HTML 标签，返回 `(close_idx, self_closing, has_attr_value)`：
 /// - `self_closing` 严格由词法状态机确定（只有真正经由语法 `/` 进入 `ClosingSpace` 的非闭合标签才为 `true`，
 ///   避免把 `<ocr-note data-source=/archive/>`、`<td data-url=https://a/>` 等无引号属性值末尾的 `/` 误判成自闭合）；
-/// - `has_attr_value` 标记该标签是否含显式 `attr=val` 赋值；
+/// - 闭合标签同样按 HTML5 词法消费并忽略多余属性（如 `</td title="<td>">`），不让属性值里的字面 `<td>` 泄露成幽灵单元格；
+/// - 失败路径自动记忆访问过的 `(AttrName起始下标, is_table_tag)`，保证畸形交错引号 HTML 保持严格 O(N) 线性时间；
 /// - 注释 `<!-- ... -->` 扫描至配对 `-->`（失败后记录起始偏移，避免 O(N²) 重复扫描）；
 /// - 常规标签按 HTML5 属性状态机解析，只在 `attr=` 后的属性值位置进入引号模式，
 ///   绝不在 OCR 正文比较式 `<td>x<y'</td><td>y'>0</td>` 里的孤立引号处误入引号模式吞掉 `</td><td>` 边界。
@@ -359,6 +363,20 @@ fn find_html_tag_end_with_hint(
     chars: &[char],
     open: usize,
     hint: &mut ScanHint,
+) -> Option<(usize, bool, bool)> {
+    let mut visited_attr_starts: Vec<(usize, bool)> = Vec::new();
+    let res = find_html_tag_end_inner(chars, open, hint, &mut visited_attr_starts);
+    if res.is_none() && !visited_attr_starts.is_empty() {
+        hint.failed_attr_start.extend(visited_attr_starts);
+    }
+    res
+}
+
+fn find_html_tag_end_inner(
+    chars: &[char],
+    open: usize,
+    hint: &mut ScanHint,
+    visited_attr_starts: &mut Vec<(usize, bool)>,
 ) -> Option<(usize, bool, bool)> {
     if chars.get(open) != Some(&'<') {
         return None;
@@ -434,30 +452,23 @@ fn find_html_tag_end_with_hint(
                     return Some((j, false, false));
                 }
                 if c == '/' {
-                    state = TagState::ClosingSpace(true);
+                    state = TagState::ClosingSpace;
                     continue;
                 }
                 if is_html_whitespace(c) {
-                    is_table_tag = !is_closing && is_table_structure_tag(&chars[name_start..j]);
-                    state = if is_closing {
-                        TagState::ClosingSpace(false)
-                    } else {
-                        TagState::AttrSpace
-                    };
+                    // 按 HTML5 词法，起始标签与闭合标签统一进入 AttrSpace（忽略闭合标签上残留的多余属性如 `</td title="<td>">`）
+                    is_table_tag = is_table_structure_tag(&chars[name_start..j]);
+                    state = TagState::AttrSpace;
                     continue;
                 }
                 // 标签名后紧跟 `'`、`"`、`<` 或其它非法字符（如 `x<y'`）→ 非 HTML 标签
                 return None;
             }
-            TagState::ClosingSpace(seen_slash) => {
+            TagState::ClosingSpace => {
                 if c == '>' {
-                    return Some((j, !is_closing && seen_slash, has_attr_value));
+                    return Some((j, !is_closing, has_attr_value));
                 }
                 if is_html_whitespace(c) {
-                    continue;
-                }
-                if c == '/' && is_closing && !seen_slash {
-                    state = TagState::ClosingSpace(true);
                     continue;
                 }
                 return None;
@@ -470,10 +481,14 @@ fn find_html_tag_end_with_hint(
                     continue;
                 }
                 if c == '/' {
-                    state = TagState::ClosingSpace(true);
+                    state = TagState::ClosingSpace;
                     continue;
                 }
                 if is_html_attr_name_char(c) {
+                    if hint.failed_attr_start.contains(&(j, is_table_tag)) {
+                        return None;
+                    }
+                    visited_attr_starts.push((j, is_table_tag));
                     state = TagState::AttrName(j);
                     continue;
                 }
@@ -500,7 +515,7 @@ fn find_html_tag_end_with_hint(
                     if !is_valid_bare_attr(&chars[attr_start..j]) {
                         return None;
                     }
-                    state = TagState::ClosingSpace(true);
+                    state = TagState::ClosingSpace;
                     continue;
                 }
                 if is_html_whitespace(c) {
@@ -526,10 +541,14 @@ fn find_html_tag_end_with_hint(
                     return Some((j, false, has_attr_value));
                 }
                 if c == '/' {
-                    state = TagState::ClosingSpace(true);
+                    state = TagState::ClosingSpace;
                     continue;
                 }
                 if is_html_attr_name_char(c) {
+                    if hint.failed_attr_start.contains(&(j, is_table_tag)) {
+                        return None;
+                    }
+                    visited_attr_starts.push((j, is_table_tag));
                     state = TagState::AttrName(j);
                     continue;
                 }
@@ -1072,14 +1091,15 @@ mod tests {
 
         // 5) 多属性分别带引号内的 `</td>` 与 `<td>`（如 `title="Close with </td>" data-example="<td>"`）
         //    按 HTML5 规范属于引号属性值，绝不得被拆成幽灵单元格；
-        //    同时兼容畸形尾斜杠闭合 `</td/>` / `</td />`、含 ZWNJ 的 `data-می‌رود` 裸属性、
-        //    HTML5 无引号属性值字面引号（`style=font-family:'Arial'`、`@click=select('x')`、`-label=O'Reilly`、`--label=O'Reilly`、`data-label:=O'Reilly`），
+        //    同时兼容畸形尾斜杠闭合 `</td/>` / `</td />`、含残留属性的闭合标签 `</td title="<td>">`、
+        //    含 ZWNJ 的 `data-می‌رود` 裸属性、HTML5 无引号属性值字面引号，
         //    以及不匹配闭合 `</th/>` 不打断同格内 `<ocr-note>…</ocr-note>` 配对作用域
         let extra = "<table><caption>Heading<td --label=O'Reilly>隐式退出标题</td>\
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
+            <td>A</td title=\"<td>\"><td>B</td>\
             <td style=font-family:'Arial'>字面引号值</td>\
-            <td>A<td -label=O'Reilly's>省略闭合格</td>\
+            <td>C<td -label=O'Reilly's>省略闭合格</td>\
             <td data-label:=O'Reilly>带冒号无引号值</td>\
             <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
             <td><span -label=O'Reilly title=\"Use <td> here\">行内短横属性</span></td>\
@@ -1096,12 +1116,12 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 10,
-            "应恰有 10 个 td（HTML5 无引号字面引号与独立引号属性均不得丢格或拆出新格）"
+            ex_td_opens, 12,
+            "应恰有 12 个 td（残留属性闭合 `</td title=\"<td>\">` 与无引号字面引号均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 9,
-            "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td（其中 1 格省略闭合）"
+            ex_td_closes, 11,
+            "尾斜杠闭合 `</td/>`、`</td />` 与残留属性闭合 `</td title=...>` 均应识别为 /td（其中 1 格省略闭合）"
         );
         assert!(
             ex_tokens
@@ -1123,8 +1143,10 @@ mod tests {
                 "隐式退出标题",
                 "完整属性文本",
                 "波斯数据属性",
-                "字面引号值",
                 "A",
+                "B",
+                "字面引号值",
+                "C",
                 "省略闭合格",
                 "带冒号无引号值",
                 "框架事件",
@@ -1133,5 +1155,12 @@ mod tests {
                 "B",
             ]
         );
+
+        // 6) 重复交错引号畸形标签 `<td a=' " x=n' b=" ` × 5000 须借 failed_attr_start 记忆化在线性时间内完成
+        let malformed = "<td a=' \" x=n' b=\" ".repeat(5000);
+        let m_chars: Vec<char> = malformed.chars().collect();
+        let m_tokens = scan_html_tokens(&m_chars);
+        assert_eq!(m_tokens.len(), 1);
+        assert!(matches!(m_tokens[0], HtmlToken::Text { .. }));
     }
 }
