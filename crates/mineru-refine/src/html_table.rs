@@ -238,6 +238,15 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
         && attr.iter().any(|c| c.is_alphanumeric())
 }
 
+/// 闭合标签上的残留属性校验：按 HTML5 容错放行任意可恢复属性名（如 `</td 隐藏 title="<td>">`、`</td -label title="<td>">`），
+/// 仅拦截明显占位符形态（未通过后缀校验的 `data-*` 如 `</td data-…>`/`</td data-···>` 或含省略号 `…`/`⋯`/`︙`/`⋮`）。
+fn is_valid_closing_attr(attr: &[char]) -> bool {
+    if has_data_prefix(attr) {
+        return is_valid_bare_attr(attr);
+    }
+    !attr.is_empty() && !attr.iter().any(|&c| matches!(c, '…' | '⋯' | '︙' | '⋮'))
+}
+
 /// HTML5 表格单元格与行组作用域追踪器（供 `garbled`、`confusion` 与自定义标签配对统一复用）。
 /// 严格遵循 HTML5 "in cell" 规则：
 /// - `</caption>`、`</colgroup>` 在单元格内属于越界闭合，一律忽略；
@@ -505,15 +514,18 @@ fn find_html_tag_end_inner(
                 if is_html_attr_name_char(c) {
                     continue;
                 }
+                let attr = &chars[attr_start..j];
                 if c == '=' {
-                    state = TagState::BeforeAttrValue(is_valid_empty_assigned_attr(
-                        &chars[attr_start..j],
-                    ));
+                    let empty_ok = if is_closing {
+                        is_valid_closing_attr(attr)
+                    } else {
+                        is_valid_empty_assigned_attr(attr)
+                    };
+                    state = TagState::BeforeAttrValue(empty_ok);
                     continue;
                 }
-                let attr = &chars[attr_start..j];
                 let bare_ok = if is_closing {
-                    is_valid_empty_assigned_attr(attr)
+                    is_valid_closing_attr(attr)
                 } else {
                     is_valid_bare_attr(attr)
                 };
@@ -534,18 +546,21 @@ fn find_html_tag_end_inner(
                 return None;
             }
             TagState::AfterAttrName(attr_start, attr_end) => {
+                let attr = &chars[attr_start..attr_end];
                 if c == '=' {
-                    state = TagState::BeforeAttrValue(is_valid_empty_assigned_attr(
-                        &chars[attr_start..attr_end],
-                    ));
+                    let empty_ok = if is_closing {
+                        is_valid_closing_attr(attr)
+                    } else {
+                        is_valid_empty_assigned_attr(attr)
+                    };
+                    state = TagState::BeforeAttrValue(empty_ok);
                     continue;
                 }
                 if is_html_whitespace(c) {
                     continue;
                 }
-                let attr = &chars[attr_start..attr_end];
                 let bare_ok = if is_closing {
-                    is_valid_empty_assigned_attr(attr)
+                    is_valid_closing_attr(attr)
                 } else {
                     is_valid_bare_attr(attr)
                 };
@@ -1117,7 +1132,7 @@ mod tests {
         let extra = "<table><caption>Heading<td --label=O'Reilly>隐式退出标题</td>\
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
-            <td>A</td 隐藏 title=\"<td>\"><td>B</td>\
+            <td>A</td 隐藏 title=\"<td>\"><td>B</td -label title=\"<td>\">\
             <td>Use </td data-…> and </td data-…=> literally</td>\
             <td>P</ocr-note title=\"<span data-code='CE0'>\">Q</td>\
             <td style=font-family:'Arial'>字面引号值</td>\
