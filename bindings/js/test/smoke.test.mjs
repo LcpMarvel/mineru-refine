@@ -220,9 +220,14 @@ test("refine：自定义 chat 回调按 (messages, tools) 传参，兼容嵌套�
 
   // >= 2^32 的 JS 安全整数与 u64 范围内的 BigInt token 计数均应无损保留
   const bigCount = 2 ** 32;
+  const dismissCall = [{
+    id: "c_usage",
+    type: "function",
+    function: { name: "dismiss", arguments: JSON.stringify({ id: "it_0002", reason: "测大整数 usage" }) },
+  }];
   const bigUsage = await refine(items, {}, undefined, async () => ({
     content: null,
-    tool_calls: [],
+    tool_calls: dismissCall,
     usage: { promptTokens: bigCount, completion_tokens: bigCount + 7 },
   }));
   assert.equal(bigUsage.report.failOpen, false);
@@ -230,7 +235,7 @@ test("refine：自定义 chat 回调按 (messages, tools) 传参，兼容嵌套�
 
   const bigIntUsage = await refine(items, {}, undefined, async () => ({
     content: null,
-    tool_calls: [],
+    tool_calls: dismissCall,
     usage: { prompt_tokens: 12n, completionTokens: 34n },
   }));
   assert.equal(bigIntUsage.report.failOpen, false);
