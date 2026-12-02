@@ -50,8 +50,16 @@ for sub_path in npm_pkgs:
     sub["version"] = version
     sub_path.write_text(json.dumps(sub, indent=2, ensure_ascii=False) + "\n")
 
+# plugin/scripts/package.json（Claude Code plugin 依赖版本同步）
+plugin_pkg_path = ROOT / "plugin/scripts/package.json"
+if plugin_pkg_path.exists():
+    plugin_pkg = json.loads(plugin_pkg_path.read_text())
+    if "dependencies" in plugin_pkg and "mineru-refine" in plugin_pkg["dependencies"]:
+        plugin_pkg["dependencies"]["mineru-refine"] = f"^{version}"
+        plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2, ensure_ascii=False) + "\n")
+
 # Cargo.lock 跟上（否则 publish 的 --locked 校验会因脏 lock 报错）
 subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=ROOT, check=True)
 
-print(f"✅ 版本已统一为 {version}（Cargo.toml / Cargo.lock / bindings/js 主包 + {len(npm_pkgs)} 个平台子包）")
+print(f"✅ 版本已统一为 {version}（Cargo.toml / Cargo.lock / bindings/js 主包 + {len(npm_pkgs)} 个平台子包 / plugin）")
 print("   记得同步 REFINE_LOGIC_VERSION（crates/mineru-refine/src/refine.rs）——逻辑没变可不动，缓存 key 用它")

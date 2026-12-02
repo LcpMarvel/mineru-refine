@@ -4,9 +4,34 @@
 # 不 cd：保持调用方 CWD 不变，让 bun 从含 .env 的工作目录自动加载 MINERU_API_TOKEN。
 set -euo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# 把 cwd 的 .env 导入真实进程环境。Bun 的 .env autoload 只进 JS process.env，
-# 不进 C environ，原生绑定/原生 fetch 经此才读得到 key；此处 source 进真实 env 兜全。
-set -a
-[ -f .env ] && . ./.env
-set +a
+# 安全解析 cwd 的 .env 导入真实进程环境（仅接受 KEY=VALUE 赋值行，绝不 source 执行任意命令）。
+# Bun 的 .env autoload 只进 JS process.env，不进 C environ；已显式设置的环境变量优先保留。
+load_dotenv_safe() {
+  local file="$1"
+  [ -f "$file" ] || return 0
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*($|#) ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]]; then
+      key="${BASH_REMATCH[2]}"
+      val="${BASH_REMATCH[3]}"
+    else
+      continue
+    fi
+    # 调用方显式传入的环境变量优先于 .env
+    [ -n "${!key+x}" ] && continue
+    val="${val#"${val%%[![:space:]]*}"}"
+    if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    else
+      val="${val%%[[:space:]]#*}"
+      val="${val%"${val##*[![:space:]]}"}"
+    fi
+    export "$key=$val"
+  done < "$file"
+}
+load_dotenv_safe .env
 exec bun "$PLUGIN_ROOT/scripts/mineru_fetch.ts" "$@"

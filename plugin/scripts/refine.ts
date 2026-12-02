@@ -10,8 +10,8 @@
 //
 // 末行输出一行 JSON 摘要，供上层程序化读取。
 
-import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { cp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 
 // MinerU 批量 API 的 zip 解包出一批带 UUID 前缀的原始件（<uuid>_origin.pdf /
 // _model.json / _content_list.json / _content_list_v2.json …），fetch 已归一化出无前缀的
@@ -26,9 +26,44 @@ if (!srcArg) throw new Error("用法: bun refine.ts <mineru-out-dir> [refined-ou
 const srcDir = resolve(srcArg);
 const dstDir = resolve(dstArg ?? `${srcDir}-refined`);
 
+/** 解析含潜在不存在尾段的真实路径（沿最近已存在祖先做 realpath，防止 symlink 别名绕过）。 */
+async function resolveRealPath(target: string): Promise<string> {
+  const abs = resolve(target);
+  const tail: string[] = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = await realpath(cur);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isSameOrInside(child: string, parent: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
 const contentPath = join(srcDir, "content_list.json");
 if (!(await Bun.file(contentPath).exists())) {
   throw new Error(`${contentPath} 不存在 — 先用 mineru_fetch.ts 解析出 MinerU 产物`);
+}
+
+// 提前拦截危险输出路径：防止 rm(dstDir) 原地删掉或连带删掉 srcDir（以及文件系统根目录）。
+const srcReal = await resolveRealPath(srcDir);
+const dstReal = await resolveRealPath(dstDir);
+if (dstReal === parse(dstReal).root) {
+  throw new Error(`输出目录不能是文件系统根目录: ${dstDir}`);
+}
+if (isSameOrInside(dstReal, srcReal) || isSameOrInside(srcReal, dstReal)) {
+  throw new Error(
+    `输出目录（${dstDir}）不能与源目录（${srcDir}）相同或互为父子目录，避免覆盖删除源产物`
+  );
 }
 
 const items = JSON.parse(await readFile(contentPath, "utf8"));
