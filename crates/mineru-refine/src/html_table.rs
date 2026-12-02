@@ -3,7 +3,7 @@
 // 避免多份副本各自漂移（如 `(?i)<t[dh]` 误匹配 `<thead>`、盲扫 `<` 吞掉 `误差 < 5%`）。
 
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// `<tr>…</tr>` 表格行正则（排除 `<track>` 等前缀碰撞；MinerU 表格不嵌套）。
@@ -517,96 +517,15 @@ fn is_custom_element_tag_name(name: &str) -> bool {
     base.contains('-')
 }
 
-/// 判断未配对自定义起始标签内部是否吞入了完整的单元格边界转移（如 `</td><td>`、`</td></tr>`、`</td></table>`）：
-/// 仅用于恢复因未闭合引号跨格吞界造成的失格（如 `<td><ocr-note title="</td><td>乙">尾</td>`），
-/// 不把属性值里孤立的 `<td>` 或 `</td>`（如 `<td><ocr-note title="Use <td> here">甲</td>`）拆成幽灵单元格。
-fn swallows_cell_transition(chars: &[char], open: usize, close: usize) -> bool {
-    let sub = &chars[open + 1..close];
-    if !sub.contains(&'<') {
-        return false;
-    }
-    let mut hint = ScanHint::default();
-    let mut i = 0usize;
-    let mut saw_cell_close = false;
-    while i < sub.len() {
-        if sub[i] == '<'
-            && let Some((tag_close, _, _)) = find_html_tag_end_with_hint(sub, i, &mut hint)
-        {
-            let name = parse_tag_name(sub, i, tag_close);
-            if saw_cell_close {
-                if matches!(
-                    name.as_str(),
-                    "td" | "th" | "tr" | "/tr" | "/table" | "/tbody" | "/thead"
-                ) {
-                    return true;
-                }
-            } else if matches!(name.as_str(), "/td" | "/th") {
-                saw_cell_close = true;
-            }
-            i = tag_close + 1;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn scan_html_tokens_raw(
-    chars: &[char],
-    rejected_opens: &HashSet<usize>,
-) -> (Vec<HtmlToken>, Vec<bool>) {
-    let mut tokens = Vec::new();
-    let mut token_has_attr_value = Vec::new();
-    let mut i = 0usize;
-    let mut text_start: Option<usize> = None;
-    let mut hint = ScanHint::default();
-
-    while i < chars.len() {
-        if chars[i] == '<'
-            && !rejected_opens.contains(&i)
-            && let Some((close, self_closing, has_attr_value)) =
-                find_html_tag_end_with_hint(chars, i, &mut hint)
-        {
-            if let Some(start) = text_start.take() {
-                tokens.push(HtmlToken::Text { start, end: i });
-                token_has_attr_value.push(false);
-            }
-            let name = parse_tag_name(chars, i, close);
-            tokens.push(HtmlToken::Tag {
-                open: i,
-                close,
-                name,
-                self_closing,
-            });
-            token_has_attr_value.push(has_attr_value);
-            i = close + 1;
-            continue;
-        }
-        if text_start.is_none() {
-            text_start = Some(i);
-        }
-        i += 1;
-    }
-    if let Some(start) = text_start {
-        tokens.push(HtmlToken::Text {
-            start,
-            end: chars.len(),
-        });
-        token_has_attr_value.push(false);
-    }
-    (tokens, token_has_attr_value)
-}
-
-/// 分析未配对的含连字符自定义标签，返回 `(downgrade_indices, rescan_open_positions)`：
-/// - 若未配对自定义起始标签吞入了完整单元格转移（`</td><td>` 等），将其 `open` 放入 `rescan_open_positions`
-///   （绝不误拒未配对闭合标签，保证重扫恢复出的合法自定义标签仍可正常配对）；
-/// - 带显式 `attr=val` 且未吞单元格转移的未闭合起始标签（如 `<ocr-note title="Use <td> here">`）保留为标签；
-/// - 无赋值的孤立比较式（`x<y_1-2>0`、`x<y-2>0`）与孤立闭合标签原位退回文本并合并相邻文本片段。
-fn analyze_unmatched_custom_tags(
-    chars: &[char],
+/// 找出应退回文本的未配对含连字符自定义标签：
+/// - 合法配对或自闭合自定义元素（`<ocr-note_v2>…</ocr-note_v2>`、`<ocr-note data-source=/archive/>…</ocr-note>`、`<ocr-note_v2/>`）
+///   及带显式 `attr=val` 的自定义起始标签（按 HTML5 规范保持其属性值不被拆成幽灵单元格，如 `<ocr-note title="Use <td> here">`）均保留为标签；
+/// - 仅对无显式赋值（`has_attr_value == false`，按词法保证内部绝不含 `<`/引号）且未配对闭合的孤立形态（如 `x<y_1-2>0`、`x<y-2>0` 或孤立闭合 `</y_1-2>`）
+///   在单遍扫描内原位退回文本并合并相邻文本片段，确保严格 O(N) 线性时间且绝不误拆引号属性。
+fn find_unmatched_custom_tag_indices(
     tokens: &[HtmlToken],
     token_has_attr_value: &[bool],
-) -> (Vec<usize>, Vec<usize>) {
+) -> Vec<usize> {
     if !tokens.iter().any(|t| {
         matches!(
             t,
@@ -617,7 +536,7 @@ fn analyze_unmatched_custom_tags(
             } if is_custom_element_tag_name(name)
         )
     }) {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let mut cell_epoch: usize = 0;
     let mut scope: Option<usize> = None;
@@ -664,27 +583,17 @@ fn analyze_unmatched_custom_tags(
         }
     }
 
-    let mut downgrade = Vec::new();
-    let mut rescan_opens = Vec::new();
-    for (idx, tok) in tokens.iter().enumerate() {
-        let HtmlToken::Tag {
-            open, close, name, ..
-        } = tok
-        else {
-            continue;
-        };
-        if !is_custom_element_tag_name(name) || matched[idx] {
-            continue;
-        }
-        let is_closing = name.starts_with('/');
-        if !is_closing && swallows_cell_transition(chars, *open, *close) {
-            rescan_opens.push(*open);
-            downgrade.push(idx);
-        } else if is_closing || !token_has_attr_value[idx] {
-            downgrade.push(idx);
-        }
-    }
-    (downgrade, rescan_opens)
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, tok)| match tok {
+            HtmlToken::Tag { name, .. } if is_custom_element_tag_name(name) && !matched[idx] => {
+                let is_closing = name.starts_with('/');
+                (is_closing || !token_has_attr_value[idx]).then_some(idx)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn downgrade_tokens_to_text(tokens: Vec<HtmlToken>, unmatched: &[usize]) -> Vec<HtmlToken> {
@@ -717,23 +626,52 @@ fn downgrade_tokens_to_text(tokens: Vec<HtmlToken>, unmatched: &[usize]) -> Vec<
     out
 }
 
-/// 将表格 HTML 的字符切片切分为 `Tag` 与 `Text` token 序列（不 panic，畸形 HTML 容错且线性时间）。
+/// 将表格 HTML 的字符切片切分为 `Tag` 与 `Text` token 序列（不 panic，畸形 HTML 容错且单遍线性时间）。
 pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
-    let mut rejected_opens = HashSet::new();
-    for pass in 0..4 {
-        let (tokens, token_has_attr_value) = scan_html_tokens_raw(chars, &rejected_opens);
-        let (downgrade, rescan_opens) =
-            analyze_unmatched_custom_tags(chars, &tokens, &token_has_attr_value);
-        if !rescan_opens.is_empty() && pass < 3 {
-            rejected_opens.extend(rescan_opens);
+    let mut tokens = Vec::new();
+    let mut token_has_attr_value = Vec::new();
+    let mut i = 0usize;
+    let mut text_start: Option<usize> = None;
+    let mut hint = ScanHint::default();
+
+    while i < chars.len() {
+        if chars[i] == '<'
+            && let Some((close, self_closing, has_attr_value)) =
+                find_html_tag_end_with_hint(chars, i, &mut hint)
+        {
+            if let Some(start) = text_start.take() {
+                tokens.push(HtmlToken::Text { start, end: i });
+                token_has_attr_value.push(false);
+            }
+            let name = parse_tag_name(chars, i, close);
+            tokens.push(HtmlToken::Tag {
+                open: i,
+                close,
+                name,
+                self_closing,
+            });
+            token_has_attr_value.push(has_attr_value);
+            i = close + 1;
             continue;
         }
-        if downgrade.is_empty() {
-            return tokens;
+        if text_start.is_none() {
+            text_start = Some(i);
         }
-        return downgrade_tokens_to_text(tokens, &downgrade);
+        i += 1;
     }
-    unreachable!()
+    if let Some(start) = text_start {
+        tokens.push(HtmlToken::Text {
+            start,
+            end: chars.len(),
+        });
+        token_has_attr_value.push(false);
+    }
+    let unmatched = find_unmatched_custom_tag_indices(&tokens, &token_has_attr_value);
+    if unmatched.is_empty() {
+        tokens
+    } else {
+        downgrade_tokens_to_text(tokens, &unmatched)
+    }
 }
 
 #[cfg(test)]
@@ -1022,37 +960,26 @@ mod tests {
             ]
         );
 
-        // 5) 未配对自定义起始标签因未闭合引号跨格吞入 `</td><td>` 时，须仅重扫吞界的起始候选、恢复双格并保留内层已配对的自定义标签
-        let cross_cell = "<table><tr><td><ocr-note title=\"</td><td>乙\">尾</td><td>x<y-2 a=\"</td><td><ocr-note>\">1</ocr-note></td></tr></table>";
-        let cc_chars: Vec<char> = cross_cell.chars().collect();
-        let cc_tokens = scan_html_tokens(&cc_chars);
-        let cc_td_opens = cc_tokens
+        // 5) 多属性分别带引号内的 `</td>` 与 `<td>`（如 `title="Close with </td>" data-example="<td>"`）
+        //    按 HTML5 规范属于引号属性值，绝不得被拆成幽灵单元格
+        let multi_attr = "<table><tr><td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td></tr></table>";
+        let ma_chars: Vec<char> = multi_attr.chars().collect();
+        let ma_tokens = scan_html_tokens(&ma_chars);
+        let ma_td_opens = ma_tokens
             .iter()
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
             .count();
         assert_eq!(
-            cc_td_opens, 4,
-            "被吞入的跨格 `</td><td>` 须完整恢复为 4 个单元格"
+            ma_td_opens, 1,
+            "独立引号属性值内的 `</td>`/`<td>` 不得被重扫成新单元格"
         );
-        assert!(
-            cc_tokens
-                .iter()
-                .any(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "ocr-note"))
-                && cc_tokens
-                    .iter()
-                    .any(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/ocr-note")),
-            "重扫后恢复出的 `<ocr-note>` 与原有 `</ocr-note>` 必须正常配对"
-        );
-        let cc_texts: Vec<String> = cc_tokens
+        let ma_texts: Vec<String> = ma_tokens
             .iter()
             .filter_map(|t| match t {
-                HtmlToken::Text { start, end } => Some(cc_chars[*start..*end].iter().collect()),
+                HtmlToken::Text { start, end } => Some(ma_chars[*start..*end].iter().collect()),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            cc_texts,
-            vec!["<ocr-note title=\"", "乙\">尾", "x<y-2 a=\"", "\">1"]
-        );
+        assert_eq!(ma_texts, vec!["完整属性文本"]);
     }
 }
