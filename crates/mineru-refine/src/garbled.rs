@@ -24,7 +24,7 @@
 // 阈值按 test_data 三份真实文档标定：乱码表 0.46，最差正常表 0.61，取 0.55。
 
 use crate::agent_loop::Logger;
-use crate::html_table::{HtmlToken, closes_table_cell, is_hanzi, scan_html_tokens};
+use crate::html_table::{HtmlToken, TableCellTracker, is_hanzi, scan_html_tokens};
 use crate::llm::{LoadImage, VisionClient};
 use crate::types::{RefItem, RemovedSpan, TableCellRewrite, TokenUsage, is_page_furniture};
 use futures::StreamExt;
@@ -149,8 +149,9 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
     let mut row = 0usize;
     let mut col_in_row = 0usize;
     let mut seen_tr = false;
-    // 打开中的单元格：(row, col, start, text, open_tag: "td" | "th")
-    let mut open: Option<(usize, usize, usize, String, &'static str)> = None;
+    // 打开中的单元格：(row, col, start, text)
+    let mut open: Option<(usize, usize, usize, String)> = None;
+    let mut tracker = TableCellTracker::default();
 
     for tok in tokens {
         match tok {
@@ -160,10 +161,11 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                 name,
                 self_closing,
             } => {
-                // 按 HTML5 规则终结当前单元格（含 `</tfoot>` 等行组边界；`/td` 与 `/th` 仅终结匹配类型）
-                let open_tag = open.as_ref().map(|(_, _, _, _, tag)| *tag);
-                let closes = closes_table_cell(name.as_str(), open_tag);
-                if closes && let Some((r, cl, start, text, _)) = open.take() {
+                // 按 HTML5 "in cell" 规则判断当前标签是否终结已打开单元格
+                // （忽略越界 `</caption>`/`</colgroup>`、无打开 `<tfoot>` 时的 `</tfoot>` 以及不匹配的 `</td/>`/`</th/>`）
+                if tracker.on_tag(name.as_str(), self_closing)
+                    && let Some((r, cl, start, text)) = open.take()
+                {
                     cells.push(Cell {
                         row: r,
                         col: cl,
@@ -181,7 +183,6 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                         col_in_row = 0;
                     }
                     "td" | "th" => {
-                        let cell_tag = if name == "th" { "th" } else { "td" };
                         if self_closing {
                             cells.push(Cell {
                                 row,
@@ -191,7 +192,7 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                                 text: String::new(),
                             });
                         } else {
-                            open = Some((row, col_in_row, tag_close + 1, String::new(), cell_tag));
+                            open = Some((row, col_in_row, tag_close + 1, String::new()));
                         }
                         col_in_row += 1;
                     }
@@ -199,13 +200,13 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                 }
             }
             HtmlToken::Text { start, end } => {
-                if let Some((_, _, _, text, _)) = &mut open {
+                if let Some((_, _, _, text)) = &mut open {
                     text.extend(&chars[start..end]);
                 }
             }
         }
     }
-    if let Some((r, cl, start, text, _)) = open.take() {
+    if let Some((r, cl, start, text)) = open.take() {
         cells.push(Cell {
             row: r,
             col: cl,
@@ -882,13 +883,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_cells_ignores_mismatched_cell_closers_and_stops_at_tfoot() {
-        let cells =
-            parse_cells("<table><tr><td>A</th/>B</td><td>C</td/><th>H</td/>X</th></tr></table>");
+    fn parse_cells_ignores_out_of_scope_closers_and_stops_at_open_tfoot() {
+        let cells = parse_cells(
+            "<table><tr><td>A</th/>B</caption>C</colgroup>D</tfoot>E</td><td>F</td/><th>H</td/>X</th></tr></table>",
+        );
         let texts: Vec<&str> = cells.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(texts, vec!["AB", "C", "HX"]);
+        assert_eq!(texts, vec!["ABCDE", "F", "HX"]);
 
-        // 回归：`<th>` 后接不匹配 `</td>` 与 `</tfoot><tbody><tr>` 时，单元格区间须在 `</tfoot>` 前收口，绝不吞掉行组标签
+        // 回归：`<tfoot>` 在作用域内时，`<th>` 后接不匹配 `</td>` 与 `</tfoot><tbody><tr>`，单元格须在 `</tfoot>` 前收口
         let html =
             "<table><tfoot><tr><th>尾注</td></tfoot><tbody><tr><td>正文</td></tr></tbody></table>";
         let chars: Vec<char> = html.chars().collect();

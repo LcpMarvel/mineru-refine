@@ -245,36 +245,33 @@ struct TableNode {
 /// 只认 td/th 单元格内的文本；行列号随 tr/td 推进。畸形 HTML（乱码表常见）与
 /// 单元格里的未转义 `<`（如 `误差 < 5%`）均容错不 panic：单元格外的散落文本直接忽略。
 fn parse_table_nodes(s: &str) -> (Vec<TableNode>, Vec<Vec<String>>) {
-    use crate::html_table::{HtmlToken, closes_table_cell, scan_html_tokens};
+    use crate::html_table::{HtmlToken, TableCellTracker, scan_html_tokens};
 
     let chars: Vec<char> = s.chars().collect();
     let tokens = scan_html_tokens(&chars);
     let mut nodes: Vec<TableNode> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut open_cell_tag: Option<&'static str> = None;
+    let mut tracker = TableCellTracker::default();
 
     for tok in tokens {
         match tok {
             HtmlToken::Tag {
                 name, self_closing, ..
-            } => match name.as_str() {
-                "tr" => {
-                    rows.push(Vec::new());
-                    open_cell_tag = None;
-                }
-                "td" | "th" => {
-                    if rows.is_empty() {
-                        rows.push(Vec::new()); // 缺 <tr> 的畸形表
+            } => {
+                tracker.on_tag(name.as_str(), self_closing);
+                match name.as_str() {
+                    "tr" => rows.push(Vec::new()),
+                    "td" | "th" => {
+                        if rows.is_empty() {
+                            rows.push(Vec::new()); // 缺 <tr> 的畸形表
+                        }
+                        rows.last_mut().unwrap().push(String::new());
                     }
-                    rows.last_mut().unwrap().push(String::new());
-                    let cell_tag = if name == "th" { "th" } else { "td" };
-                    open_cell_tag = (!self_closing).then_some(cell_tag);
+                    _ => {}
                 }
-                tag if closes_table_cell(tag, open_cell_tag) => open_cell_tag = None,
-                _ => {} // table/br/… 不影响行列结构（br 只是切断文本节点）
-            },
+            }
             HtmlToken::Text { start, end } => {
-                if open_cell_tag.is_none() || start >= end {
+                if tracker.open_cell().is_none() || start >= end {
                     continue;
                 }
                 let row = rows.len() - 1;
@@ -1527,10 +1524,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_table_nodes_ignores_mismatched_cell_closers_and_keeps_custom_scope() {
+    fn parse_table_nodes_ignores_out_of_scope_closers_and_keeps_custom_scope() {
         let (_nodes, rows) = parse_table_nodes(
-            "<table><tr><td><ocr-note title=\"source\">A</th/>B</ocr-note></td><td>C</td/><th>H</td/>X</th></tr></table>",
+            "<table><tr><td><ocr-note title=\"source\">A</th/>B</caption>C</colgroup>D</tfoot>E</ocr-note></td><td>F</td/><th>H</td/>X</th></tr></table>",
         );
-        assert_eq!(rows, vec![vec!["AB", "C", "HX"]]);
+        assert_eq!(rows, vec![vec!["ABCDE", "F", "HX"]]);
     }
 }

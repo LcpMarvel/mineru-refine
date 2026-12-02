@@ -234,16 +234,104 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
         && attr.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 判断标签名是否按 HTML5 规则终结当前打开中的 `<td>` / `<th>` 单元格（供 `garbled`、`confusion` 与自定义标签作用域统一复用）：
-/// - 表格单元格/行/行组/表格边界（含 `<tfoot>`/`</tfoot>`、`<tbody>`/`</tbody>`、`<thead>`/`</thead>` 等）始终终结；
-/// - `</td>` 与 `</th>` 仅终结匹配的 `open_cell_tag`（避免 `<td>A</th/>B</td>` 误截断丢字）。
-pub(crate) fn closes_table_cell(tag_name: &str, open_cell_tag: Option<&str>) -> bool {
-    match tag_name {
-        "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "caption" | "colgroup" | "/tr"
-        | "/table" | "/tbody" | "/thead" | "/tfoot" | "/caption" | "/colgroup" => true,
-        "/td" => open_cell_tag == Some("td"),
-        "/th" => open_cell_tag == Some("th"),
-        _ => false,
+/// 判定属性名是否形如 shell 选项（`-` 开头，如 `--field-separator`）或 shell/make 复合赋值操作符
+/// （以 `+`/`:`/`?`/`!` 结尾，如 `CFLAGS+=`、`FOO:=`），仅对这类形态拦截无引号值里的字面引号，
+/// 不误伤框架属性（如 `@click=select('x')`、`:class=fn('x')`）与常规属性（如 `style=font-family:'Arial'`）。
+fn is_shell_like_assigned_attr(attr: &[char]) -> bool {
+    attr.first() == Some(&'-') || matches!(attr.last(), Some('+' | ':' | '?' | '!'))
+}
+
+/// HTML5 表格单元格与行组作用域追踪器（供 `garbled`、`confusion` 与自定义标签配对统一复用）。
+/// 严格遵循 HTML5 "in cell" 规则：
+/// - `</caption>`、`</colgroup>` 在单元格内属于越界闭合，一律忽略；
+/// - `</thead>` / `</tbody>` / `</tfoot>` 仅在对应行组打开时终结单元格（直接进入 `<tr>`/`<td>` 时按 HTML5 视为隐式 `tbody`）；
+/// - `</td>` 与 `</th>` 仅终结匹配的当前单元格类型（避免 `<td>A</th/>B</td>` 误截断丢字）。
+#[derive(Default)]
+pub(crate) struct TableCellTracker {
+    open_cell: Option<&'static str>,
+    open_row_group: Option<&'static str>,
+}
+
+impl TableCellTracker {
+    pub(crate) fn open_cell(&self) -> Option<&'static str> {
+        self.open_cell
+    }
+
+    /// 推进一个标签，返回该标签是否终结了此前打开中的单元格。
+    pub(crate) fn on_tag(&mut self, tag_name: &str, self_closing: bool) -> bool {
+        let was_open = self.open_cell.is_some();
+        match tag_name {
+            "table" => {
+                if !self_closing && self.open_cell.is_none() {
+                    self.open_row_group = None;
+                }
+                false
+            }
+            "thead" | "tbody" | "tfoot" => {
+                self.open_cell = None;
+                self.open_row_group = (!self_closing).then_some(match tag_name {
+                    "thead" => "thead",
+                    "tfoot" => "tfoot",
+                    _ => "tbody",
+                });
+                was_open
+            }
+            "caption" | "col" | "colgroup" => {
+                self.open_cell = None;
+                was_open
+            }
+            "tr" => {
+                self.open_cell = None;
+                if self.open_row_group.is_none() && !self_closing {
+                    self.open_row_group = Some("tbody");
+                }
+                was_open
+            }
+            "td" | "th" => {
+                if self.open_row_group.is_none() {
+                    self.open_row_group = Some("tbody");
+                }
+                self.open_cell =
+                    (!self_closing).then_some(if tag_name == "th" { "th" } else { "td" });
+                was_open
+            }
+            "/td" => {
+                if self.open_cell == Some("td") {
+                    self.open_cell = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            "/th" => {
+                if self.open_cell == Some("th") {
+                    self.open_cell = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            "/tr" => {
+                self.open_cell = None;
+                was_open
+            }
+            "/thead" | "/tbody" | "/tfoot" => {
+                let target = &tag_name[1..];
+                if self.open_row_group == Some(target) {
+                    self.open_cell = None;
+                    self.open_row_group = None;
+                    was_open
+                } else {
+                    false
+                }
+            }
+            "/table" => {
+                self.open_cell = None;
+                self.open_row_group = None;
+                was_open
+            }
+            _ => false,
+        }
     }
 }
 
@@ -258,15 +346,15 @@ enum TagState {
     /// `(attr_start, attr_end)`
     AfterAttrName(usize, usize),
     /// `empty_ok`：是否允许表格缺值容错（`<td rowspan=>`/`<td 列名=>`，拦住 `<td data-…=>`）；
-    /// `is_shell_opt`：属性名是否形如 shell 选项（`-` 开头，如 `--field-separator`，防 `sort <input --field-separator=$'\t' >output` 误吞）
+    /// `is_shell_like`：属性名是否形如 shell 选项/复合赋值（防 `--field-separator=$'\t'`、`CFLAGS+=$'-g'` 误吞）
     BeforeAttrValue {
         empty_ok: bool,
-        is_shell_opt: bool,
+        is_shell_like: bool,
     },
-    /// `is_shell_opt`：继承自 `BeforeAttrValue`，仅对 `-` 开头的命令行选项拒绝无引号值里的字面引号，
+    /// `is_shell_like`：继承自 `BeforeAttrValue`，仅对 shell 选项/复合赋值拒绝无引号值里的字面引号，
     /// 不误伤框架属性（如 `<span @click=select('x')>`）与常规属性（如 `style=font-family:'Arial'`）。
     UnquotedValue {
-        is_shell_opt: bool,
+        is_shell_like: bool,
     },
     /// `(quote_char, quote_open_idx)`
     QuotedValue(char, usize),
@@ -411,7 +499,7 @@ fn find_html_tag_end_with_hint(
                     let attr = &chars[attr_start..j];
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_opt: attr.first() == Some(&'-'),
+                        is_shell_like: is_shell_like_assigned_attr(attr),
                     };
                     continue;
                 }
@@ -440,7 +528,7 @@ fn find_html_tag_end_with_hint(
                     let attr = &chars[attr_start..attr_end];
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_opt: attr.first() == Some(&'-'),
+                        is_shell_like: is_shell_like_assigned_attr(attr),
                     };
                     continue;
                 }
@@ -465,7 +553,7 @@ fn find_html_tag_end_with_hint(
             }
             TagState::BeforeAttrValue {
                 empty_ok,
-                is_shell_opt,
+                is_shell_like,
             } => {
                 if is_html_whitespace(c) {
                     continue;
@@ -495,9 +583,9 @@ fn find_html_tag_end_with_hint(
                     return (is_table_tag && empty_ok).then_some((j, false, has_attr_value));
                 }
                 has_attr_value = true;
-                state = TagState::UnquotedValue { is_shell_opt };
+                state = TagState::UnquotedValue { is_shell_like };
             }
-            TagState::UnquotedValue { is_shell_opt } => {
+            TagState::UnquotedValue { is_shell_like } => {
                 if c == '>' {
                     return Some((j, false, has_attr_value));
                 }
@@ -506,8 +594,8 @@ fn find_html_tag_end_with_hint(
                     continue;
                 }
                 // 按 HTML5 无引号属性值规则，字面引号（如 `style=font-family:'Arial'`、`@click=select('x')`）属于值内容；
-                // 仅对 `-` 开头的命令行选项（如 `sort <input --field-separator=$'\t' >output`）遇引号拒绝。
-                if c == '<' || (is_shell_opt && matches!(c, '"' | '\'')) {
+                // 仅对 shell 选项/复合赋值（如 `--field-separator=$'\t'`、`CFLAGS+=$'-g'`）遇引号拒绝。
+                if c == '<' || (is_shell_like && matches!(c, '"' | '\'')) {
                     return None;
                 }
             }
@@ -581,7 +669,7 @@ fn find_unmatched_custom_tag_indices(
         return Vec::new();
     }
     let mut cell_epoch: usize = 0;
-    let mut open_cell_tag: Option<&'static str> = None;
+    let mut tracker = TableCellTracker::default();
     let mut scope: Option<usize> = None;
     let mut stacks: HashMap<(&str, Option<usize>), Vec<usize>> = HashMap::new();
     let mut matched = vec![false; tokens.len()];
@@ -593,19 +681,18 @@ fn find_unmatched_custom_tag_indices(
         else {
             continue;
         };
-        if matches!(name.as_str(), "td" | "th") {
-            if !self_closing {
+        let is_cell_start = matches!(name.as_str(), "td" | "th");
+        let closed_prev = tracker.on_tag(name.as_str(), *self_closing);
+        if is_cell_start {
+            if tracker.open_cell().is_some() {
                 cell_epoch += 1;
-                open_cell_tag = Some(if name == "th" { "th" } else { "td" });
                 scope = Some(cell_epoch);
             } else {
-                open_cell_tag = None;
                 scope = None;
             }
             continue;
         }
-        if closes_table_cell(name.as_str(), open_cell_tag) {
-            open_cell_tag = None;
+        if closed_prev {
             scope = None;
             continue;
         }
@@ -1016,6 +1103,7 @@ mod tests {
             <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
             <td><ocr-note title=\"source\">A</th/>B</ocr-note></td>\
             <td>sort <input --field-separator=$'\\t' >output</td>\
+            <td>make <input CFLAGS+=$'-g' >output</td>\
             </tr></table>";
         let ex_chars: Vec<char> = extra.chars().collect();
         let ex_tokens = scan_html_tokens(&ex_chars);
@@ -1028,11 +1116,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 6,
-            "应恰有 6 个 td（框架属性与独立引号属性均不得拆出新格）"
+            ex_td_opens, 7,
+            "应恰有 7 个 td（框架属性与独立引号属性均不得拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 6,
+            ex_td_closes, 7,
             "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
         );
         assert!(
@@ -1058,6 +1146,7 @@ mod tests {
                 "A",
                 "B",
                 "sort <input --field-separator=$'\\t' >output",
+                "make <input CFLAGS+=$'-g' >output",
             ]
         );
     }
