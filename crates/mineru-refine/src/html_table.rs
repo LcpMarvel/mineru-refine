@@ -234,32 +234,20 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
         && attr.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 判定属性名是否形如 shell/make 复合赋值操作符（以 `+`/`:`/`?`/`!` 结尾，如 `CFLAGS+=`、`FOO:=`）。
-fn is_shell_compound_assign_attr(attr: &[char]) -> bool {
-    matches!(attr.last(), Some('+' | ':' | '?' | '!'))
-}
-
-/// HTML5 表格单元格、标题与行组作用域追踪器（供 `garbled`、`confusion` 与自定义标签配对统一复用）。
+/// HTML5 表格单元格与行组作用域追踪器（供 `garbled`、`confusion` 与自定义标签配对统一复用）。
 /// 严格遵循 HTML5 "in cell" 规则：
 /// - `</caption>`、`</colgroup>` 在单元格内属于越界闭合，一律忽略；
 /// - `</thead>` / `</tbody>` / `</tfoot>` 仅在对应行组打开时终结单元格（直接进入 `<tr>`/`<td>` 时按 HTML5 视为隐式 `tbody`）；
-/// - `</td>` 与 `</th>` 仅终结匹配的当前单元格类型（避免 `<td>A</th/>B</td>` 误截断丢字）；
-/// - 同步追踪 `<caption>` 文本区，确保标题文本内的 shell 重定向与单元格正文同等受保护。
+/// - `</td>` 与 `</th>` 仅终结匹配的当前单元格类型（避免 `<td>A</th/>B</td>` 误截断丢字）。
 #[derive(Default)]
 pub(crate) struct TableCellTracker {
     open_cell: Option<&'static str>,
     open_row_group: Option<&'static str>,
-    in_caption: bool,
 }
 
 impl TableCellTracker {
     pub(crate) fn open_cell(&self) -> Option<&'static str> {
         self.open_cell
-    }
-
-    /// 是否处于表格正文区（打开中的单元格或 `<caption>` 标题文本区），区别于标签间的纯结构边界。
-    pub(crate) fn in_text_context(&self) -> bool {
-        self.open_cell.is_some() || self.in_caption
     }
 
     /// 推进一个标签，返回该标签是否终结了此前打开中的单元格。
@@ -269,13 +257,11 @@ impl TableCellTracker {
             "table" => {
                 if self.open_cell.is_none() {
                     self.open_row_group = None;
-                    self.in_caption = false;
                 }
                 false
             }
             "thead" | "tbody" | "tfoot" => {
                 self.open_cell = None;
-                self.in_caption = false;
                 // HTML5 对非 void 行组标签忽略尾随 `/`（如 `<tfoot/>` 仍开启 tfoot 行组）
                 self.open_row_group = Some(match tag_name {
                     "thead" => "thead",
@@ -284,33 +270,20 @@ impl TableCellTracker {
                 });
                 was_open
             }
-            "caption" => {
+            "caption" | "col" | "colgroup" => {
                 self.open_cell = None;
+                // 按 HTML5 规则进入 caption/col/colgroup 隐式退出当前行组，后续行归属隐式 tbody
                 self.open_row_group = None;
-                self.in_caption = true;
-                was_open
-            }
-            "/caption" => {
-                self.in_caption = false;
-                false
-            }
-            "col" | "colgroup" => {
-                self.open_cell = None;
-                // 按 HTML5 规则进入 col/colgroup 隐式退出当前行组与 caption，后续行归属隐式 tbody
-                self.open_row_group = None;
-                self.in_caption = false;
                 was_open
             }
             "tr" => {
                 self.open_cell = None;
-                self.in_caption = false;
                 if self.open_row_group.is_none() {
                     self.open_row_group = Some("tbody");
                 }
                 was_open
             }
             "td" | "th" => {
-                self.in_caption = false;
                 if self.open_row_group.is_none() {
                     self.open_row_group = Some("tbody");
                 }
@@ -351,37 +324,11 @@ impl TableCellTracker {
             "/table" => {
                 self.open_cell = None;
                 self.open_row_group = None;
-                self.in_caption = false;
                 was_open
             }
             _ => false,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AttrQuoteGuardKind {
-    None,
-    /// `--` 长命令行选项（无引号值内遇任意引号即拒绝）
-    LongOpt,
-    /// 单短横选项（仅在无引号值出现 `$'`/`$"` 或成对引号如 `prefix'value'` 时拒绝，放行 `-label=O'Reilly`）
-    SingleDashOpt,
-    /// 复合赋值名（如 `CFLAGS+`）：仅当无引号值以 `$'`/`$"` 开头时拒绝，放行 `data-label:=O'Reilly`
-    CompoundAssign,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UnquotedQuoteGuard {
-    None,
-    AnyQuote,
-    DollarQuote {
-        expect_quote: bool,
-    },
-    SingleDashOption {
-        expect_dollar_quote: bool,
-        seen_single: bool,
-        seen_double: bool,
-    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -394,13 +341,9 @@ enum TagState {
     AttrName(usize),
     /// `(attr_start, attr_end)`
     AfterAttrName(usize, usize),
-    /// `empty_ok`：是否允许表格缺值容错（`<td rowspan=>`/`<td 列名=>`，拦住 `<td data-…=>`）；
-    /// `quote_kind`：在单元格/`<caption>` 文本区内控制无引号值的 shell 引号启发式，纯结构边界处恒为 `None`。
-    BeforeAttrValue {
-        empty_ok: bool,
-        quote_kind: AttrQuoteGuardKind,
-    },
-    UnquotedValue(UnquotedQuoteGuard),
+    /// `empty_ok`：是否允许表格缺值容错（`<td rowspan=>`/`<td _=>`/`<td 列名=>`，拦住 `<td data-…=>`/`<td data-···=>`）
+    BeforeAttrValue(bool),
+    UnquotedValue,
     /// `(quote_char, quote_open_idx)`
     QuotedValue(char, usize),
 }
@@ -410,27 +353,11 @@ enum TagState {
 ///   避免把 `<ocr-note data-source=/archive/>`、`<td data-url=https://a/>` 等无引号属性值末尾的 `/` 误判成自闭合）；
 /// - `has_attr_value` 标记该标签是否含显式 `attr=val` 赋值；
 /// - 注释 `<!-- ... -->` 扫描至配对 `-->`（失败后记录起始偏移，避免 O(N²) 重复扫描）；
-/// - 常规标签按 HTML 属性状态机解析，只在 `attr=` 后的属性值位置进入引号模式，
+/// - 常规标签按 HTML5 属性状态机解析，只在 `attr=` 后的属性值位置进入引号模式，
 ///   绝不在 OCR 正文比较式 `<td>x<y'</td><td>y'>0</td>` 里的孤立引号处误入引号模式吞掉 `</td><td>` 边界。
-fn classify_attr_quote_guard(attr: &[char], in_text_context: bool) -> AttrQuoteGuardKind {
-    if !in_text_context {
-        return AttrQuoteGuardKind::None;
-    }
-    if attr.starts_with(&['-', '-']) {
-        AttrQuoteGuardKind::LongOpt
-    } else if attr.first() == Some(&'-') {
-        AttrQuoteGuardKind::SingleDashOpt
-    } else if is_shell_compound_assign_attr(attr) {
-        AttrQuoteGuardKind::CompoundAssign
-    } else {
-        AttrQuoteGuardKind::None
-    }
-}
-
 fn find_html_tag_end_with_hint(
     chars: &[char],
     open: usize,
-    in_text_context: bool,
     hint: &mut ScanHint,
 ) -> Option<(usize, bool, bool)> {
     if chars.get(open) != Some(&'<') {
@@ -557,11 +484,9 @@ fn find_html_tag_end_with_hint(
                     continue;
                 }
                 if c == '=' {
-                    let attr = &chars[attr_start..j];
-                    state = TagState::BeforeAttrValue {
-                        empty_ok: is_valid_empty_assigned_attr(attr),
-                        quote_kind: classify_attr_quote_guard(attr, in_text_context),
-                    };
+                    state = TagState::BeforeAttrValue(is_valid_empty_assigned_attr(
+                        &chars[attr_start..j],
+                    ));
                     continue;
                 }
                 if c == '>' {
@@ -586,11 +511,9 @@ fn find_html_tag_end_with_hint(
             }
             TagState::AfterAttrName(attr_start, attr_end) => {
                 if c == '=' {
-                    let attr = &chars[attr_start..attr_end];
-                    state = TagState::BeforeAttrValue {
-                        empty_ok: is_valid_empty_assigned_attr(attr),
-                        quote_kind: classify_attr_quote_guard(attr, in_text_context),
-                    };
+                    state = TagState::BeforeAttrValue(is_valid_empty_assigned_attr(
+                        &chars[attr_start..attr_end],
+                    ));
                     continue;
                 }
                 if is_html_whitespace(c) {
@@ -612,10 +535,7 @@ fn find_html_tag_end_with_hint(
                 }
                 return None;
             }
-            TagState::BeforeAttrValue {
-                empty_ok,
-                quote_kind,
-            } => {
+            TagState::BeforeAttrValue(empty_ok) => {
                 if is_html_whitespace(c) {
                     continue;
                 }
@@ -639,26 +559,14 @@ fn find_html_tag_end_with_hint(
                     return None;
                 }
                 if c == '>' {
-                    // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td 列名=>`），避免丢掉单元格边界；
-                    // 仅放行属性名本身合法的表格标签，拦住正文占位符 `<td data-…=>` 与非表格 `x<y a=>z`。
+                    // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td 列名=>`），避免丢掉单元格边界；
+                    // 仅放行属性名本身合法的表格标签，拦住正文占位符 `<td data-…=>` / `<td data-···=>` 与非表格 `x<y a=>z`。
                     return (is_table_tag && empty_ok).then_some((j, false, has_attr_value));
                 }
                 has_attr_value = true;
-                let guard = match quote_kind {
-                    AttrQuoteGuardKind::None => UnquotedQuoteGuard::None,
-                    AttrQuoteGuardKind::LongOpt => UnquotedQuoteGuard::AnyQuote,
-                    AttrQuoteGuardKind::CompoundAssign => UnquotedQuoteGuard::DollarQuote {
-                        expect_quote: c == '$',
-                    },
-                    AttrQuoteGuardKind::SingleDashOpt => UnquotedQuoteGuard::SingleDashOption {
-                        expect_dollar_quote: c == '$',
-                        seen_single: false,
-                        seen_double: false,
-                    },
-                };
-                state = TagState::UnquotedValue(guard);
+                state = TagState::UnquotedValue;
             }
-            TagState::UnquotedValue(guard) => {
+            TagState::UnquotedValue => {
                 if c == '>' {
                     return Some((j, false, has_attr_value));
                 }
@@ -666,58 +574,9 @@ fn find_html_tag_end_with_hint(
                     state = TagState::AttrSpace;
                     continue;
                 }
+                // 按 HTML5 无引号属性值规则，字面引号（如 `style=font-family:'Arial'`、`@click=select('x')`）属于值内容，仅遇 `<` 放弃
                 if c == '<' {
                     return None;
-                }
-                match guard {
-                    UnquotedQuoteGuard::None => {}
-                    UnquotedQuoteGuard::AnyQuote => {
-                        if matches!(c, '"' | '\'') {
-                            return None;
-                        }
-                    }
-                    UnquotedQuoteGuard::DollarQuote { expect_quote } => {
-                        if expect_quote {
-                            if matches!(c, '"' | '\'') {
-                                return None;
-                            }
-                            state = TagState::UnquotedValue(UnquotedQuoteGuard::None);
-                        }
-                    }
-                    UnquotedQuoteGuard::SingleDashOption {
-                        expect_dollar_quote,
-                        seen_single,
-                        seen_double,
-                    } => {
-                        if expect_dollar_quote && matches!(c, '"' | '\'') {
-                            return None;
-                        }
-                        if c == '\'' {
-                            if seen_single {
-                                return None;
-                            }
-                            state = TagState::UnquotedValue(UnquotedQuoteGuard::SingleDashOption {
-                                expect_dollar_quote: false,
-                                seen_single: true,
-                                seen_double,
-                            });
-                        } else if c == '"' {
-                            if seen_double {
-                                return None;
-                            }
-                            state = TagState::UnquotedValue(UnquotedQuoteGuard::SingleDashOption {
-                                expect_dollar_quote: false,
-                                seen_single,
-                                seen_double: true,
-                            });
-                        } else if expect_dollar_quote {
-                            state = TagState::UnquotedValue(UnquotedQuoteGuard::SingleDashOption {
-                                expect_dollar_quote: false,
-                                seen_single,
-                                seen_double,
-                            });
-                        }
-                    }
                 }
             }
             TagState::QuotedValue(q, _) => {
@@ -884,19 +743,17 @@ pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
     let mut i = 0usize;
     let mut text_start: Option<usize> = None;
     let mut hint = ScanHint::default();
-    let mut tracker = TableCellTracker::default();
 
     while i < chars.len() {
         if chars[i] == '<'
             && let Some((close, self_closing, has_attr_value)) =
-                find_html_tag_end_with_hint(chars, i, tracker.in_text_context(), &mut hint)
+                find_html_tag_end_with_hint(chars, i, &mut hint)
         {
             if let Some(start) = text_start.take() {
                 tokens.push(HtmlToken::Text { start, end: i });
                 token_has_attr_value.push(false);
             }
             let name = parse_tag_name(chars, i, close);
-            tracker.on_tag(&name, self_closing);
             tokens.push(HtmlToken::Tag {
                 open: i,
                 close,
@@ -1216,36 +1073,20 @@ mod tests {
         // 5) 多属性分别带引号内的 `</td>` 与 `<td>`（如 `title="Close with </td>" data-example="<td>"`）
         //    按 HTML5 规范属于引号属性值，绝不得被拆成幽灵单元格；
         //    同时兼容畸形尾斜杠闭合 `</td/>` / `</td />`、含 ZWNJ 的 `data-می‌رود` 裸属性、
-        //    无引号属性值内字面引号（含 `style=font-family:'Arial'` 与框架 `@click=select('x')`）、
-        //    保护 shell 重定向 `sort <input --field-separator=$'\t' >output`，
+        //    HTML5 无引号属性值字面引号（`style=font-family:'Arial'`、`@click=select('x')`、`-label=O'Reilly`、`--label=O'Reilly`、`data-label:=O'Reilly`），
         //    以及不匹配闭合 `</th/>` 不打断同格内 `<ocr-note>…</ocr-note>` 配对作用域
-        let extra = "<table><caption>sort <td --field-separator=$'\\t' >output</caption><tr>\
+        let extra = "<table><caption>Heading<td --label=O'Reilly>隐式退出标题</td>\
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td style=font-family:'Arial'>字面引号值</td>\
-            <td -label=O'Reilly>短横属性无引号值</td>\
-            <td --label=O'Reilly>双短横结构属性</td>\
-            <td data-label:=$'sale'>美元引号结构属性</td>\
+            <td>A<td -label=O'Reilly's>省略闭合格</td>\
             <td data-label:=O'Reilly>带冒号无引号值</td>\
             <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
             <td><span -label=O'Reilly title=\"Use <td> here\">行内短横属性</span></td>\
             <td><ocr-note title=\"source\">A</th/>B</ocr-note></td>\
-            <td>sort <input --field-separator=$'\\t' >output</td>\
-            <td>sort <tr --field-separator=$'\\t' >output</td>\
-            <td>grep <input --include=prefix'*.txt' pattern >output</td>\
-            <td>java <input -Dlabel=prefix'value' Main >output</td>\
-            <td>make <input CFLAGS+=$'-g' >output</td>\
             </tr></table>";
         let ex_chars: Vec<char> = extra.chars().collect();
         let ex_tokens = scan_html_tokens(&ex_chars);
-        let ex_tr_opens = ex_tokens
-            .iter()
-            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "tr"))
-            .count();
-        assert_eq!(
-            ex_tr_opens, 1,
-            "形似表格标签的 shell 重定向 `sort <tr --field-separator=$'\\t' >output` 不得误判为新行 <tr>"
-        );
         let ex_td_opens = ex_tokens
             .iter()
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
@@ -1255,12 +1096,12 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 15,
-            "应恰有 15 个 td（caption 内 shell 重定向不得开幽灵格，行内单短横属性与结构边界均正常识别）"
+            ex_td_opens, 10,
+            "应恰有 10 个 td（HTML5 无引号字面引号与独立引号属性均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 15,
-            "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
+            ex_td_closes, 9,
+            "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td（其中 1 格省略闭合）"
         );
         assert!(
             ex_tokens
@@ -1278,23 +1119,18 @@ mod tests {
         assert_eq!(
             ex_texts,
             vec![
-                "sort <td --field-separator=$'\\t' >output",
+                "Heading",
+                "隐式退出标题",
                 "完整属性文本",
                 "波斯数据属性",
                 "字面引号值",
-                "短横属性无引号值",
-                "双短横结构属性",
-                "美元引号结构属性",
+                "A",
+                "省略闭合格",
                 "带冒号无引号值",
                 "框架事件",
                 "行内短横属性",
                 "A",
                 "B",
-                "sort <input --field-separator=$'\\t' >output",
-                "sort <tr --field-separator=$'\\t' >output",
-                "grep <input --include=prefix'*.txt' pattern >output",
-                "java <input -Dlabel=prefix'value' Main >output",
-                "make <input CFLAGS+=$'-g' >output",
             ]
         );
     }
