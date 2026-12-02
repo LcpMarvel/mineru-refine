@@ -265,6 +265,23 @@ fn is_deferrable_open_bare_attr(attr: &[char]) -> bool {
     is_valid_closing_attr(attr) && attr.iter().any(|c| c.is_alphanumeric())
 }
 
+/// 判断非 ASCII 裸词是否为中文逻辑比较连接词（如 `t<tr 且 u=v 且 z>0`、`t<tr 且 u=>0` 中的 `且`/`或`/`与`/`并`/`则`/`故`/`并且`/`或者`/`以及`），
+/// 将行内复合比较式守卫精确限定在真正含比较连接词的表达式上，绝不误伤省略闭合格后的 `<td>A<td 隐藏 x=12 y>123</td>` 或 `<td>A<td 隐藏 x=>123</td>`。
+fn is_comparison_conjunction(attr: &[char]) -> bool {
+    matches!(
+        attr,
+        ['且']
+            | ['或']
+            | ['与']
+            | ['并']
+            | ['则']
+            | ['故']
+            | ['并', '且']
+            | ['或', '者']
+            | ['以', '及']
+    )
+}
+
 /// 判断属性名是否为单字母 ASCII 数学变量（含可选数字或 `_数字` 下标，如 `u`、`z`、`x1`、`x_1`）。
 fn is_single_ascii_math_var(attr: &[char]) -> bool {
     let Some((&first, rest)) = attr.split_first() else {
@@ -278,8 +295,8 @@ fn is_single_ascii_math_var(attr: &[char]) -> bool {
 }
 
 /// 判断无引号赋值左值是否形似数学变量/算式（如 `u=v`、`x1=y1`、`a-b=0`、`a-=1`），
-/// 仅在同时满足行内比较式上下文（前紧贴操作数 `t<`、后紧贴右值 `>0`、含可疑裸属性且无确认 HTML 属性）时用于拦住
-/// `t<tr 且 u=v 且 z>0` 与 `t<tr 且 u=>0`，绝不伤及真实 HTML 属性（`<td 隐藏 x=12>`、`<path 注释 d=M0,0L1,1 />`、`<td 隐藏 _=>` 等）。
+/// 仅在同时满足行内比较式上下文（前紧贴操作数 `t<`、后紧贴右值 `>0`、含比较连接词且无确认 HTML 属性）时用于拦住
+/// `t<tr 且 u=v 且 z>0` 与 `t<tr 且 u=>0`，绝不伤及真实 HTML 属性（`<td 隐藏 x=12>`、`<td>A<td 隐藏 x=12 y>123</td>`、`<path 注释 d=M0,0L1,1 />`、`<td 隐藏 _=>` 等）。
 fn is_math_comparison_lhs(attr: &[char]) -> bool {
     if is_single_ascii_math_var(attr) {
         return true;
@@ -302,17 +319,20 @@ fn encode_attr_memo_mode(
     is_closing: bool,
     is_table_tag: bool,
     has_confirmed_html_attr: bool,
+    has_comparison_conjunction: bool,
     has_attr_value: bool,
     has_suspect_bare_attr: bool,
 ) -> u8 {
     let validity_state = if has_confirmed_html_attr {
         0u8
-    } else if has_suspect_bare_attr {
-        if has_attr_value { 3u8 } else { 4u8 }
+    } else if has_comparison_conjunction {
+        if has_attr_value { 1u8 } else { 2u8 }
     } else if has_attr_value {
-        1u8
+        3u8
+    } else if has_suspect_bare_attr {
+        4u8
     } else {
-        2u8
+        5u8
     };
     (u8::from(inline_open) << 5)
         | (u8::from(is_closing) << 4)
@@ -521,13 +541,14 @@ fn find_html_tag_end_inner(
     let mut is_table_tag = false;
     let mut has_attr_value = false;
     // 是否已有确凿 HTML 属性证据（已完成引号属性值，或非数学左值的无引号属性赋值）；
-    // 仅当同时满足“行内前贴操作数 `t<` + 含可疑裸属性 `且` + 无确凿 HTML 属性 + 末尾落于数学变量 `z>0` 或缺值 `u=>0`”时，
-    // 才拒绝复合 OCR 比较式（`t<tr 且 u=v 且 z>0`、`t<tr 且 u=>0`），完整保留一切真实 HTML 标签。
+    // 仅当同时满足“行内前贴操作数 `t<` + 含逻辑比较连接词（如 `且`）+ 无确凿 HTML 属性 + 末尾落于数学变量 `z>0` 或缺值 `u=>0`”时，
+    // 才拒绝复合 OCR 比较式（`t<tr 且 u=v 且 z>0`、`t<tr 且 u=>0`），完整保留一切真实 HTML 标签（含 `<td>A<td 隐藏 x=12 y>123</td>`）。
     let mut has_confirmed_html_attr = false;
     // 起始标签上出现非标准但可延迟判定的裸属性（如 `<td 隐藏 title="Use <td> here">`）时不提前打断，
     // 待扫完整个属性列表后再按 `!has_suspect_bare_attr || has_attr_value` 决定是否放行：
     // 含显式 `attr=val` 的真实 HTML 标签完整保留，无赋值的 OCR 比较式（`t<tr 且 t>0`、`x<y 且 y>0`）仍拒绝。
     let mut has_suspect_bare_attr = false;
+    let mut has_comparison_conjunction = false;
     // 仅当本次扫描曾在引号属性值内跨过后续 `<` 候选时，后续候选才可能重新踏入本次访问过的 AttrName 起点
     let mut crossed_lt_in_quote = false;
     for (j, &c) in chars.iter().enumerate().skip(name_start) {
@@ -596,6 +617,7 @@ fn find_html_tag_end_inner(
                         is_closing,
                         is_table_tag,
                         has_confirmed_html_attr,
+                        has_comparison_conjunction,
                         has_attr_value,
                         has_suspect_bare_attr,
                     );
@@ -641,10 +663,13 @@ fn find_html_tag_end_inner(
                             return None;
                         }
                         has_suspect_bare_attr = true;
+                        if is_comparison_conjunction(attr) {
+                            has_comparison_conjunction = true;
+                        }
                     }
                     if c == '>' {
                         if !is_closing
-                            && has_suspect_bare_attr
+                            && has_comparison_conjunction
                             && !has_confirmed_html_attr
                             && inline_open
                             && is_single_ascii_math_var(attr)
@@ -689,10 +714,13 @@ fn find_html_tag_end_inner(
                         return None;
                     }
                     has_suspect_bare_attr = true;
+                    if is_comparison_conjunction(attr) {
+                        has_comparison_conjunction = true;
+                    }
                 }
                 if c == '>' {
                     if !is_closing
-                        && has_suspect_bare_attr
+                        && has_comparison_conjunction
                         && !has_confirmed_html_attr
                         && inline_open
                         && is_single_ascii_math_var(attr)
@@ -716,6 +744,7 @@ fn find_html_tag_end_inner(
                         is_closing,
                         is_table_tag,
                         has_confirmed_html_attr,
+                        has_comparison_conjunction,
                         has_attr_value,
                         has_suspect_bare_attr,
                     );
@@ -755,7 +784,7 @@ fn find_html_tag_end_inner(
                 }
                 if c == '>' {
                     if !is_closing
-                        && has_suspect_bare_attr
+                        && has_comparison_conjunction
                         && !has_confirmed_html_attr
                         && inline_open
                         && math_lhs
@@ -1296,6 +1325,8 @@ mod tests {
             <td 隐藏 (click)=toggle()>括号事件格</td>\
             <td 隐藏 v-on:click.stop=toggle>指令格</td>\
             <td 隐藏 x=12>123</td>\
+            <td>M<td 隐藏 x=12 y>123</td>\
+            <td>N<td 隐藏 x=>456</td>\
             <td><svg><path 注释 d=M0,0L1,1 /></svg>矢量格</td>\
             <td 隐藏 rowspan=>裸属性加缺值合并行</td>\
             <td 隐藏 _=>裸属性加下划线缺值</td>\
@@ -1334,12 +1365,12 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 39,
-            "应恰有 39 个 td（完整保留所有合法 HTML 表格/属性/自闭合/嵌套形态，同时拦住 `t<tr 且 u=v 且 z>0`、`t<tr 且 u=>0` 与占位符）"
+            ex_td_opens, 43,
+            "应恰有 43 个 td（完整保留所有合法 HTML 表格/省略闭合格/属性/自闭合/嵌套形态，同时拦住 `t<tr 且 u=v 且 z>0`、`t<tr 且 u=>0` 与占位符）"
         );
         assert_eq!(
-            ex_td_closes, 38,
-            "闭合标签占位符 `</td data-…>` / `</td data-…=>` / `</td ...>` 不得误判为 /td（其中 1 格省略闭合）"
+            ex_td_closes, 40,
+            "闭合标签占位符 `</td data-…>` / `</td data-…=>` / `</td ...>` 不得误判为 /td（其中 3 格省略闭合）"
         );
         let ex_tr_opens = ex_tokens
             .iter()
@@ -1376,6 +1407,10 @@ mod tests {
                 "括号事件格",
                 "指令格",
                 "123",
+                "M",
+                "123",
+                "N",
+                "456",
                 "矢量格",
                 "裸属性加缺值合并行",
                 "裸属性加下划线缺值",
