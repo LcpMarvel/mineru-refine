@@ -262,14 +262,15 @@ impl TableCellTracker {
         let was_open = self.open_cell.is_some();
         match tag_name {
             "table" => {
-                if !self_closing && self.open_cell.is_none() {
+                if self.open_cell.is_none() {
                     self.open_row_group = None;
                 }
                 false
             }
             "thead" | "tbody" | "tfoot" => {
                 self.open_cell = None;
-                self.open_row_group = (!self_closing).then_some(match tag_name {
+                // HTML5 对非 void 行组标签忽略尾随 `/`（如 `<tfoot/>` 仍开启 tfoot 行组）
+                self.open_row_group = Some(match tag_name {
                     "thead" => "thead",
                     "tfoot" => "tfoot",
                     _ => "tbody",
@@ -278,11 +279,13 @@ impl TableCellTracker {
             }
             "caption" | "col" | "colgroup" => {
                 self.open_cell = None;
+                // 按 HTML5 规则进入 caption/colgroup 隐式退出当前行组，后续行应归属隐式 tbody
+                self.open_row_group = None;
                 was_open
             }
             "tr" => {
                 self.open_cell = None;
-                if self.open_row_group.is_none() && !self_closing {
+                if self.open_row_group.is_none() {
                     self.open_row_group = Some("tbody");
                 }
                 was_open
@@ -351,10 +354,11 @@ enum TagState {
         empty_ok: bool,
         is_shell_like: bool,
     },
-    /// `is_shell_like`：继承自 `BeforeAttrValue`，仅对 shell 选项/复合赋值拒绝无引号值里的字面引号，
-    /// 不误伤框架属性（如 `<span @click=select('x')>`）与常规属性（如 `style=font-family:'Arial'`）。
+    /// `expect_shell_quote`：当 `is_shell_like` 且无引号属性值以 `$` 开头时置 `true`，
+    /// 仅在紧跟 `'`/`"`（shell ANSI-C `$'...'` / `$"..."` 引用，如 `CFLAGS+=$'-g'`、`--field-separator=$'\t'`）时拒绝，
+    /// 保留 `<td data-label:=O'Reilly>`、`<span @click=select('x')>`、`style=font-family:'Arial'` 等合法 HTML 属性。
     UnquotedValue {
-        is_shell_like: bool,
+        expect_shell_quote: bool,
     },
     /// `(quote_char, quote_open_idx)`
     QuotedValue(char, usize),
@@ -583,9 +587,11 @@ fn find_html_tag_end_with_hint(
                     return (is_table_tag && empty_ok).then_some((j, false, has_attr_value));
                 }
                 has_attr_value = true;
-                state = TagState::UnquotedValue { is_shell_like };
+                state = TagState::UnquotedValue {
+                    expect_shell_quote: is_shell_like && c == '$',
+                };
             }
-            TagState::UnquotedValue { is_shell_like } => {
+            TagState::UnquotedValue { expect_shell_quote } => {
                 if c == '>' {
                     return Some((j, false, has_attr_value));
                 }
@@ -593,10 +599,16 @@ fn find_html_tag_end_with_hint(
                     state = TagState::AttrSpace;
                     continue;
                 }
-                // 按 HTML5 无引号属性值规则，字面引号（如 `style=font-family:'Arial'`、`@click=select('x')`）属于值内容；
-                // 仅对 shell 选项/复合赋值（如 `--field-separator=$'\t'`、`CFLAGS+=$'-g'`）遇引号拒绝。
-                if c == '<' || (is_shell_like && matches!(c, '"' | '\'')) {
+                if c == '<' {
                     return None;
+                }
+                if expect_shell_quote {
+                    if matches!(c, '"' | '\'') {
+                        return None;
+                    }
+                    state = TagState::UnquotedValue {
+                        expect_shell_quote: false,
+                    };
                 }
             }
             TagState::QuotedValue(q, _) => {
@@ -1100,6 +1112,7 @@ mod tests {
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td style=font-family:'Arial'>字面引号值</td>\
+            <td data-label:=O'Reilly>带冒号无引号值</td>\
             <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
             <td><ocr-note title=\"source\">A</th/>B</ocr-note></td>\
             <td>sort <input --field-separator=$'\\t' >output</td>\
@@ -1116,11 +1129,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 7,
-            "应恰有 7 个 td（框架属性与独立引号属性均不得拆出新格）"
+            ex_td_opens, 8,
+            "应恰有 8 个 td（框架属性、带冒号无引号属性与独立引号属性均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 7,
+            ex_td_closes, 8,
             "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
         );
         assert!(
@@ -1142,6 +1155,7 @@ mod tests {
                 "完整属性文本",
                 "波斯数据属性",
                 "字面引号值",
+                "带冒号无引号值",
                 "框架事件",
                 "A",
                 "B",

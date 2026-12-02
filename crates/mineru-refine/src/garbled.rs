@@ -903,5 +903,27 @@ mod tests {
         );
         assert_eq!(cells2[0].text, "尾注");
         assert_eq!(cells2[1].text, "正文");
+
+        // 回归：`<caption>` 隐式结束未闭合 `<thead>` 后，后续行归属隐式 `<tbody>`，`</tbody>` 必须收口单元格不吞表外文本
+        let cap_html = "<table><thead><tr><th>H<caption>C</caption><tr><td>A</tbody>note</table>";
+        let cap_chars: Vec<char> = cap_html.chars().collect();
+        let cap_cells = parse_cells(cap_html);
+        assert_eq!(cap_cells.len(), 2);
+        let cap_span: String = cap_chars[cap_cells[1].start..cap_cells[1].end]
+            .iter()
+            .collect();
+        assert_eq!(cap_span, "A");
+        assert_eq!(cap_cells[1].text, "A");
+
+        // 回归：非 void 行组标签 `<tfoot/>` 按 HTML5 忽略尾斜杠仍开启 tfoot，`</tfoot>` 须收口单元格不吞表外文本
+        let tfoot_html = "<table><tfoot/><tr><td>A</tfoot>note</table>";
+        let tf_chars: Vec<char> = tfoot_html.chars().collect();
+        let tf_cells = parse_cells(tfoot_html);
+        assert_eq!(tf_cells.len(), 1);
+        let tf_span: String = tf_chars[tf_cells[0].start..tf_cells[0].end]
+            .iter()
+            .collect();
+        assert_eq!(tf_span, "A");
+        assert_eq!(tf_cells[0].text, "A");
     }
 }
