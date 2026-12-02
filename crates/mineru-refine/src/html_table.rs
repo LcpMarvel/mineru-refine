@@ -503,8 +503,8 @@ fn find_html_tag_end_with_hint(
                     let attr = &chars[attr_start..j];
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_opt: attr.first() == Some(&'-'),
-                        is_compound_assign: is_shell_compound_assign_attr(attr),
+                        is_shell_opt: !is_table_tag && attr.first() == Some(&'-'),
+                        is_compound_assign: !is_table_tag && is_shell_compound_assign_attr(attr),
                     };
                     continue;
                 }
@@ -533,8 +533,8 @@ fn find_html_tag_end_with_hint(
                     let attr = &chars[attr_start..attr_end];
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_opt: attr.first() == Some(&'-'),
-                        is_compound_assign: is_shell_compound_assign_attr(attr),
+                        is_shell_opt: !is_table_tag && attr.first() == Some(&'-'),
+                        is_compound_assign: !is_table_tag && is_shell_compound_assign_attr(attr),
                     };
                     continue;
                 }
@@ -1120,6 +1120,7 @@ mod tests {
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td style=font-family:'Arial'>字面引号值</td>\
+            <td -label=O'Reilly>短横属性无引号值</td>\
             <td data-label:=O'Reilly>带冒号无引号值</td>\
             <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
             <td><ocr-note title=\"source\">A</th/>B</ocr-note></td>\
@@ -1138,11 +1139,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 9,
-            "应恰有 9 个 td（框架属性、带冒号无引号属性与独立引号属性均不得丢格或拆出新格）"
+            ex_td_opens, 10,
+            "应恰有 10 个 td（表格短横/冒号无引号属性与框架属性均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 9,
+            ex_td_closes, 10,
             "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
         );
         assert!(
@@ -1164,6 +1165,7 @@ mod tests {
                 "完整属性文本",
                 "波斯数据属性",
                 "字面引号值",
+                "短横属性无引号值",
                 "带冒号无引号值",
                 "框架事件",
                 "A",
