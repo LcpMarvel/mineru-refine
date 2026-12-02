@@ -137,11 +137,10 @@ fn is_pcen_non_ascii(c: char) -> bool {
     )
 }
 
-/// HTML5 自定义元素（须含 `-`）额外允许的标签名字符：`_`、`.`、Unicode 连接控制符（`U+200C`/`U+200D`）
-/// 及 PCEN 合法的 Unicode 字母/数字/组合标记/连接符/破折号/中点
+/// HTML5 自定义元素（须含 `-`）额外允许的标签名字符：`_`、`.` 及 PCEN 合法的 Unicode 字母/数字/组合标记/连接符/破折号/中点/连接控制符（`U+200C`/`U+200D`）
 /// （同时排除 `，`、`。`、`…` 等正文标点，避免把 `x<a-b，c>0` 或无连字符的 `x<y_1>0` 误判为标签）。
 fn is_custom_tag_name_char(c: char) -> bool {
-    matches!(c, '_' | '.' | '\u{200C}' | '\u{200D}')
+    matches!(c, '_' | '.')
         || (!c.is_ascii() && is_pcen_non_ascii(c) && is_bare_data_attr_suffix_char(c))
 }
 
@@ -170,7 +169,7 @@ static BARE_DATA_NON_ASCII_EXTRA: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn is_bare_data_attr_suffix_char(c: char) -> bool {
-    if is_strict_ascii_attr_char(c) || c.is_alphanumeric() {
+    if is_strict_ascii_attr_char(c) || c.is_alphanumeric() || matches!(c, '\u{200C}' | '\u{200D}') {
         return true;
     }
     if c.is_ascii() {
@@ -230,7 +229,8 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TagState {
     TagName,
-    ClosingSpace,
+    /// `seen_slash`：标记是否已遇到尾随 `/`（兼容 `<br/>` 与可恢复的畸形闭合 `</td/>` / `</td />`）
+    ClosingSpace(bool),
     AttrSpace,
     /// `(attr_start)`
     AttrName(usize),
@@ -328,14 +328,14 @@ fn find_html_tag_end_with_hint(
                 if c == '>' {
                     return Some((j, false, false));
                 }
-                if c == '/' && !is_closing {
-                    state = TagState::ClosingSpace;
+                if c == '/' {
+                    state = TagState::ClosingSpace(true);
                     continue;
                 }
                 if is_html_whitespace(c) {
                     is_table_tag = !is_closing && is_table_structure_tag(&chars[name_start..j]);
                     state = if is_closing {
-                        TagState::ClosingSpace
+                        TagState::ClosingSpace(false)
                     } else {
                         TagState::AttrSpace
                     };
@@ -344,11 +344,15 @@ fn find_html_tag_end_with_hint(
                 // 标签名后紧跟 `'`、`"`、`<` 或其它非法字符（如 `x<y'`）→ 非 HTML 标签
                 return None;
             }
-            TagState::ClosingSpace => {
+            TagState::ClosingSpace(seen_slash) => {
                 if c == '>' {
-                    return Some((j, !is_closing, has_attr_value));
+                    return Some((j, !is_closing && seen_slash, has_attr_value));
                 }
                 if is_html_whitespace(c) {
+                    continue;
+                }
+                if c == '/' && is_closing && !seen_slash {
+                    state = TagState::ClosingSpace(true);
                     continue;
                 }
                 return None;
@@ -361,7 +365,7 @@ fn find_html_tag_end_with_hint(
                     continue;
                 }
                 if c == '/' {
-                    state = TagState::ClosingSpace;
+                    state = TagState::ClosingSpace(true);
                     continue;
                 }
                 if is_html_attr_name_char(c) {
@@ -391,7 +395,7 @@ fn find_html_tag_end_with_hint(
                     if !is_valid_bare_attr(&chars[attr_start..j]) {
                         return None;
                     }
-                    state = TagState::ClosingSpace;
+                    state = TagState::ClosingSpace(true);
                     continue;
                 }
                 if is_html_whitespace(c) {
@@ -417,7 +421,7 @@ fn find_html_tag_end_with_hint(
                     return Some((j, false, has_attr_value));
                 }
                 if c == '/' {
-                    state = TagState::ClosingSpace;
+                    state = TagState::ClosingSpace(true);
                     continue;
                 }
                 if is_html_attr_name_char(c) {
@@ -465,7 +469,8 @@ fn find_html_tag_end_with_hint(
                     state = TagState::AttrSpace;
                     continue;
                 }
-                if matches!(c, '<' | '"' | '\'') {
+                // 按 HTML5 无引号属性值规则，字面引号（如 `style=font-family:'Arial'`）属于值内容，仅遇 `<` 放弃
+                if c == '<' {
                     return None;
                 }
             }
@@ -961,25 +966,35 @@ mod tests {
         );
 
         // 5) 多属性分别带引号内的 `</td>` 与 `<td>`（如 `title="Close with </td>" data-example="<td>"`）
-        //    按 HTML5 规范属于引号属性值，绝不得被拆成幽灵单元格
-        let multi_attr = "<table><tr><td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td></tr></table>";
-        let ma_chars: Vec<char> = multi_attr.chars().collect();
-        let ma_tokens = scan_html_tokens(&ma_chars);
-        let ma_td_opens = ma_tokens
+        //    按 HTML5 规范属于引号属性值，绝不得被拆成幽灵单元格；
+        //    同时兼容畸形尾斜杠闭合 `</td/>` / `</td />`、含 ZWNJ 的 `data-می‌رود` 裸属性、以及无引号属性值内字面引号 `style=font-family:'Arial'`
+        let extra = "<table><tr>\
+            <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
+            <td data-می\u{200C}رود>波斯数据属性</td />\
+            <td style=font-family:'Arial'>字面引号值</td>\
+            </tr></table>";
+        let ex_chars: Vec<char> = extra.chars().collect();
+        let ex_tokens = scan_html_tokens(&ex_chars);
+        let ex_td_opens = ex_tokens
             .iter()
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
             .count();
+        let ex_td_closes = ex_tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
+            .count();
+        assert_eq!(ex_td_opens, 3, "应恰有 3 个 td（独立引号属性不得拆出新格）");
         assert_eq!(
-            ma_td_opens, 1,
-            "独立引号属性值内的 `</td>`/`<td>` 不得被重扫成新单元格"
+            ex_td_closes, 3,
+            "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
         );
-        let ma_texts: Vec<String> = ma_tokens
+        let ex_texts: Vec<String> = ex_tokens
             .iter()
             .filter_map(|t| match t {
-                HtmlToken::Text { start, end } => Some(ma_chars[*start..*end].iter().collect()),
+                HtmlToken::Text { start, end } => Some(ex_chars[*start..*end].iter().collect()),
                 _ => None,
             })
             .collect();
-        assert_eq!(ma_texts, vec!["完整属性文本"]);
+        assert_eq!(ex_texts, vec!["完整属性文本", "波斯数据属性", "字面引号值"]);
     }
 }
