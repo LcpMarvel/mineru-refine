@@ -234,11 +234,9 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
         && attr.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 判定属性名是否形如 shell 选项（`-` 开头，如 `--field-separator`）或 shell/make 复合赋值操作符
-/// （以 `+`/`:`/`?`/`!` 结尾，如 `CFLAGS+=`、`FOO:=`），仅对这类形态拦截无引号值里的字面引号，
-/// 不误伤框架属性（如 `@click=select('x')`、`:class=fn('x')`）与常规属性（如 `style=font-family:'Arial'`）。
-fn is_shell_like_assigned_attr(attr: &[char]) -> bool {
-    attr.first() == Some(&'-') || matches!(attr.last(), Some('+' | ':' | '?' | '!'))
+/// 判定属性名是否形如 shell/make 复合赋值操作符（以 `+`/`:`/`?`/`!` 结尾，如 `CFLAGS+=`、`FOO:=`）。
+fn is_shell_compound_assign_attr(attr: &[char]) -> bool {
+    matches!(attr.last(), Some('+' | ':' | '?' | '!'))
 }
 
 /// HTML5 表格单元格与行组作用域追踪器（供 `garbled`、`confusion` 与自定义标签配对统一复用）。
@@ -349,16 +347,18 @@ enum TagState {
     /// `(attr_start, attr_end)`
     AfterAttrName(usize, usize),
     /// `empty_ok`：是否允许表格缺值容错（`<td rowspan=>`/`<td 列名=>`，拦住 `<td data-…=>`）；
-    /// `is_shell_like`：属性名是否形如 shell 选项/复合赋值（防 `--field-separator=$'\t'`、`CFLAGS+=$'-g'` 误吞）
+    /// `is_shell_opt`：`-` 开头的命令行选项（如 `--field-separator`、`--include`），其无引号值遇任意引号均拒绝；
+    /// `is_compound_assign`：以 `+`/`:`/`?`/`!` 结尾的复合赋值名（如 `CFLAGS+`），仅在无引号值以 `$'`/`$"` 开头时拒绝，保留 `data-label:=O'Reilly`。
     BeforeAttrValue {
         empty_ok: bool,
-        is_shell_like: bool,
+        is_shell_opt: bool,
+        is_compound_assign: bool,
     },
-    /// `expect_shell_quote`：当 `is_shell_like` 且无引号属性值以 `$` 开头时置 `true`，
-    /// 仅在紧跟 `'`/`"`（shell ANSI-C `$'...'` / `$"..."` 引用，如 `CFLAGS+=$'-g'`、`--field-separator=$'\t'`）时拒绝，
-    /// 保留 `<td data-label:=O'Reilly>`、`<span @click=select('x')>`、`style=font-family:'Arial'` 等合法 HTML 属性。
+    /// `reject_any_quote`：对 `-` 开头 shell 选项拒绝无引号值里的任意引号（含 `--include=prefix'*.txt'`、`--field-separator=$'\t'`）；
+    /// `expect_dollar_quote`：对复合赋值名仅在开头 `$` 后紧跟 `'`/`"`（如 `CFLAGS+=$'-g'`）时拒绝，保留 `<td data-label:=O'Reilly>`。
     UnquotedValue {
-        expect_shell_quote: bool,
+        reject_any_quote: bool,
+        expect_dollar_quote: bool,
     },
     /// `(quote_char, quote_open_idx)`
     QuotedValue(char, usize),
@@ -503,7 +503,8 @@ fn find_html_tag_end_with_hint(
                     let attr = &chars[attr_start..j];
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_like: is_shell_like_assigned_attr(attr),
+                        is_shell_opt: attr.first() == Some(&'-'),
+                        is_compound_assign: is_shell_compound_assign_attr(attr),
                     };
                     continue;
                 }
@@ -532,7 +533,8 @@ fn find_html_tag_end_with_hint(
                     let attr = &chars[attr_start..attr_end];
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_like: is_shell_like_assigned_attr(attr),
+                        is_shell_opt: attr.first() == Some(&'-'),
+                        is_compound_assign: is_shell_compound_assign_attr(attr),
                     };
                     continue;
                 }
@@ -557,7 +559,8 @@ fn find_html_tag_end_with_hint(
             }
             TagState::BeforeAttrValue {
                 empty_ok,
-                is_shell_like,
+                is_shell_opt,
+                is_compound_assign,
             } => {
                 if is_html_whitespace(c) {
                     continue;
@@ -588,10 +591,14 @@ fn find_html_tag_end_with_hint(
                 }
                 has_attr_value = true;
                 state = TagState::UnquotedValue {
-                    expect_shell_quote: is_shell_like && c == '$',
+                    reject_any_quote: is_shell_opt,
+                    expect_dollar_quote: is_compound_assign && c == '$',
                 };
             }
-            TagState::UnquotedValue { expect_shell_quote } => {
+            TagState::UnquotedValue {
+                reject_any_quote,
+                expect_dollar_quote,
+            } => {
                 if c == '>' {
                     return Some((j, false, has_attr_value));
                 }
@@ -602,12 +609,13 @@ fn find_html_tag_end_with_hint(
                 if c == '<' {
                     return None;
                 }
-                if expect_shell_quote {
-                    if matches!(c, '"' | '\'') {
-                        return None;
-                    }
+                if (reject_any_quote || expect_dollar_quote) && matches!(c, '"' | '\'') {
+                    return None;
+                }
+                if expect_dollar_quote {
                     state = TagState::UnquotedValue {
-                        expect_shell_quote: false,
+                        reject_any_quote,
+                        expect_dollar_quote: false,
                     };
                 }
             }
@@ -1116,6 +1124,7 @@ mod tests {
             <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
             <td><ocr-note title=\"source\">A</th/>B</ocr-note></td>\
             <td>sort <input --field-separator=$'\\t' >output</td>\
+            <td>grep <input --include=prefix'*.txt' pattern >output</td>\
             <td>make <input CFLAGS+=$'-g' >output</td>\
             </tr></table>";
         let ex_chars: Vec<char> = extra.chars().collect();
@@ -1129,11 +1138,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 8,
-            "应恰有 8 个 td（框架属性、带冒号无引号属性与独立引号属性均不得丢格或拆出新格）"
+            ex_td_opens, 9,
+            "应恰有 9 个 td（框架属性、带冒号无引号属性与独立引号属性均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 8,
+            ex_td_closes, 9,
             "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
         );
         assert!(
@@ -1160,6 +1169,7 @@ mod tests {
                 "A",
                 "B",
                 "sort <input --field-separator=$'\\t' >output",
+                "grep <input --include=prefix'*.txt' pattern >output",
                 "make <input CFLAGS+=$'-g' >output",
             ]
         );
