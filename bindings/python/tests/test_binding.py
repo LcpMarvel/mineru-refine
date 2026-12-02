@@ -28,8 +28,16 @@ class PythonBindingTests(unittest.TestCase):
             "render_markdown",
             "detect_suspects",
             "clear_refine_cache",
+            "RefineResult",
+            "RefineReport",
+            "WorkItem",
+            "ModelConfig",
+            "ProviderConfig",
+            "Progress",
+            "VisionProtocol",
         ):
             self.assertIn(name, mineru_refine.__all__)
+            self.assertTrue(hasattr(mineru_refine, name), f"运行时缺少导出符号 {name}")
 
         pkg_dir = Path(mineru_refine.__file__).resolve().parent
         self.assertTrue((pkg_dir / "__init__.pyi").is_file(), "缺少 PEP 561 .pyi 类型存根")

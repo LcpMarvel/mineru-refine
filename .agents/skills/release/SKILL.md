@@ -74,3 +74,10 @@ git push origin master vX.Y.Z
 - https://github.com/LcpMarvel/mineru-refine/actions
 
 不要轮询、不要后台监控 CI 运行状态。
+npm 发布完成后，如需让 Claude Code plugin 跟进新版本，执行：
+
+```bash
+python3 scripts/bump_version.py --sync-plugin X.Y.Z
+```
+
+它会原子更新 `plugin/scripts/package.json` 与 `plugin/scripts/bun.lock`，保证两者始终一致。
