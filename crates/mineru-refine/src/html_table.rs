@@ -85,13 +85,71 @@ impl ScanHint {
     }
 }
 
-fn is_tag_name_char(c: char) -> bool {
+/// HTML5 规范定义的 ASCII 语法空白符（不含 `\u{00A0}` 不间断空格与 `\u{3000}` 全角空格）。
+fn is_html_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C')
+}
+
+fn eq_ascii_ci(chars: &[char], target: &str) -> bool {
+    chars.len() == target.len()
+        && chars
+            .iter()
+            .zip(target.bytes())
+            .all(|(&c, b)| c.is_ascii() && (c as u8).eq_ignore_ascii_case(&b))
+}
+
+fn is_table_structure_tag(name: &[char]) -> bool {
+    matches!(name.len(), 2 | 3 | 5 | 7 | 8)
+        && (eq_ascii_ci(name, "td")
+            || eq_ascii_ci(name, "th")
+            || eq_ascii_ci(name, "tr")
+            || eq_ascii_ci(name, "col")
+            || eq_ascii_ci(name, "table")
+            || eq_ascii_ci(name, "thead")
+            || eq_ascii_ci(name, "tbody")
+            || eq_ascii_ci(name, "tfoot")
+            || eq_ascii_ci(name, "caption")
+            || eq_ascii_ci(name, "colgroup"))
+}
+
+fn is_standard_tag_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | ':')
 }
 
-/// HTML5 规范的合法属性名字符（排除空白、控制符、引号与标签边界符号）。
+/// WHATWG HTML5 PotentialCustomElementName（PCENChar）的非 ASCII 合法码位区间。
+fn is_pcen_non_ascii(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00B7}'
+            | '\u{00C0}'..='\u{00D6}'
+            | '\u{00D8}'..='\u{00F6}'
+            | '\u{00F8}'..='\u{037D}'
+            | '\u{037F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{203F}'..='\u{2040}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+/// HTML5 自定义元素（须含 `-`）额外允许的标签名字符：`_`、`.` 及 PCEN 合法的 Unicode 字母/数字/组合标记/连接符/破折号/中点
+/// （同时排除 `，`、`。`、`…` 等正文标点，避免把 `x<a-b，c>0` 或无连字符的 `x<y_1>0` 误判为标签）。
+fn is_custom_tag_name_char(c: char) -> bool {
+    matches!(c, '_' | '.')
+        || (!c.is_ascii() && is_pcen_non_ascii(c) && is_bare_data_attr_suffix_char(c))
+}
+
+fn is_tag_name_char(c: char) -> bool {
+    is_standard_tag_name_char(c) || is_custom_tag_name_char(c)
+}
+
+/// HTML5 规范的合法属性名字符（排除 HTML ASCII 空白、控制符、引号与标签边界符号）。
 fn is_html_attr_name_char(c: char) -> bool {
-    !c.is_whitespace() && !c.is_control() && !matches!(c, '/' | '>' | '<' | '=' | '"' | '\'')
+    !is_html_whitespace(c) && !c.is_control() && !matches!(c, '/' | '>' | '<' | '=' | '"' | '\'')
 }
 
 fn is_strict_ascii_attr_start(c: char) -> bool {
@@ -219,11 +277,24 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
     // 自该偏移起到 EOF 若未进入引号即到达串尾，说明该偏移之后已无任何 `>`。
     let mut unquoted_scan_from = name_start;
     let mut state = TagState::TagName;
+    let mut tag_has_hyphen = false;
+    let mut tag_has_custom_only = false;
+    let mut is_table_tag = false;
     for (j, &c) in chars.iter().enumerate().skip(name_start) {
         match state {
             TagState::TagName => {
-                if is_tag_name_char(c) {
+                if is_standard_tag_name_char(c) {
+                    if c == '-' {
+                        tag_has_hyphen = true;
+                    }
                     continue;
+                }
+                if is_custom_tag_name_char(c) {
+                    tag_has_custom_only = true;
+                    continue;
+                }
+                if tag_has_custom_only && !tag_has_hyphen {
+                    return None;
                 }
                 if c == '>' {
                     return Some(j);
@@ -232,7 +303,8 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     state = TagState::ClosingSpace;
                     continue;
                 }
-                if c.is_whitespace() {
+                if is_html_whitespace(c) {
+                    is_table_tag = !is_closing && is_table_structure_tag(&chars[name_start..j]);
                     state = if is_closing {
                         TagState::ClosingSpace
                     } else {
@@ -247,7 +319,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                 if c == '>' {
                     return Some(j);
                 }
-                if c.is_whitespace() {
+                if is_html_whitespace(c) {
                     continue;
                 }
                 return None;
@@ -256,7 +328,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                 if c == '>' {
                     return Some(j);
                 }
-                if c.is_whitespace() {
+                if is_html_whitespace(c) {
                     continue;
                 }
                 if c == '/' {
@@ -287,7 +359,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     state = TagState::ClosingSpace;
                     continue;
                 }
-                if c.is_whitespace() {
+                if is_html_whitespace(c) {
                     state = TagState::AfterAttrName(attr_start, j);
                     continue;
                 }
@@ -298,7 +370,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     state = TagState::BeforeAttrValue;
                     continue;
                 }
-                if c.is_whitespace() {
+                if is_html_whitespace(c) {
                     continue;
                 }
                 if !is_valid_bare_attr(&chars[attr_start..attr_end]) {
@@ -318,7 +390,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                 return None;
             }
             TagState::BeforeAttrValue => {
-                if c.is_whitespace() {
+                if is_html_whitespace(c) {
                     continue;
                 }
                 if c == '"' {
@@ -335,8 +407,13 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     state = TagState::QuotedValue('\'', j);
                     continue;
                 }
-                if c == '<' || c == '>' {
+                if c == '<' {
                     return None;
+                }
+                if c == '>' {
+                    // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`），避免丢掉单元格边界；
+                    // 非表格标签仍拒绝，防止把正文里的 `x<y a=>z` 误吞成标签。
+                    return is_table_tag.then_some(j);
                 }
                 state = TagState::UnquotedValue;
             }
@@ -344,7 +421,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                 if c == '>' {
                     return Some(j);
                 }
-                if c.is_whitespace() {
+                if is_html_whitespace(c) {
                     state = TagState::AttrSpace;
                     continue;
                 }
@@ -377,7 +454,10 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
 fn parse_tag_meta(chars: &[char], open: usize, close: usize) -> (String, bool) {
     let inner = &chars[open + 1..close];
     let mut name = String::new();
-    let mut iter = inner.iter().skip_while(|c| c.is_whitespace()).peekable();
+    let mut iter = inner
+        .iter()
+        .skip_while(|c| is_html_whitespace(**c))
+        .peekable();
     let is_closing = if iter.peek() == Some(&&'/') {
         name.push('/');
         iter.next();
@@ -396,7 +476,7 @@ fn parse_tag_meta(chars: &[char], open: usize, close: usize) -> (String, bool) {
         && inner
             .iter()
             .rev()
-            .find(|c| !c.is_whitespace())
+            .find(|c| !is_html_whitespace(**c))
             .is_some_and(|c| *c == '/');
     (name, self_closing)
 }
@@ -629,6 +709,74 @@ mod tests {
                 "JP",
                 "NFD",
                 "甲",
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_html_tokens_handles_html_whitespace_custom_elements_and_empty_table_attr() {
+        // 1) 无引号属性值内含 NBSP（\u{00A0}）按 HTML5 属于值本身，不得被拆成非法裸属性
+        // 2) 合法 HTML5 自定义元素（含 `-` 与 `_`/`.`/Unicode，如 `ocr-note_v2`、`ocr-note.v2`、`ocr-注`）须识别为标签；
+        //    无连字符的数学变量比较式（如 `x<y_1>0`、`x<y.z>0`）与含中文逗号的 `x<a-b，c>0` 仍保留为文本
+        // 3) 畸形表格标签缺失属性值（`<td rowspan=>`、`<th colspan= >`）保留单元格边界
+        let html = "<table><tr>\
+            <td title=费率\u{00A0}5%>甲</td>\
+            <td><ocr-note_v2 class=\"a\">注1</ocr-note_v2><ocr-note.v2>注2</ocr-note.v2><ocr-注>注3</ocr-注></td>\
+            <td rowspan=>缺值单元格</td>\
+            <th colspan= >缺值表头</th>\
+            <td>x<y_1>0</td>\
+            <td>x<y.z>0</td>\
+            <td>x<a-b，c>0</td>\
+            </tr></table>";
+        let chars: Vec<char> = html.chars().collect();
+        let tokens = scan_html_tokens(&chars);
+
+        let td_opens = tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
+            .count();
+        let th_opens = tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "th"))
+            .count();
+        assert_eq!(td_opens, 6);
+        assert_eq!(th_opens, 1);
+
+        for expected_tag in [
+            "ocr-note_v2",
+            "/ocr-note_v2",
+            "ocr-note.v2",
+            "/ocr-note.v2",
+            "ocr-注",
+            "/ocr-注",
+        ] {
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| matches!(t, HtmlToken::Tag { name, .. } if name == expected_tag)),
+                "应识别自定义元素标签 {expected_tag}"
+            );
+        }
+
+        let texts: Vec<String> = tokens
+            .iter()
+            .filter_map(|t| match t {
+                HtmlToken::Text { start, end } => Some(chars[*start..*end].iter().collect()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "甲",
+                "注1",
+                "注2",
+                "注3",
+                "缺值单元格",
+                "缺值表头",
+                "x<y_1>0",
+                "x<y.z>0",
+                "x<a-b，c>0",
             ]
         );
     }
