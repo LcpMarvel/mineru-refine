@@ -347,15 +347,16 @@ enum TagState {
     /// `(attr_start, attr_end)`
     AfterAttrName(usize, usize),
     /// `empty_ok`：是否允许表格缺值容错（`<td rowspan=>`/`<td 列名=>`，拦住 `<td data-…=>`）；
-    /// `is_shell_long_opt`：`--` 开头的长命令行选项（如 `--field-separator`、`--include`），其无引号值遇任意引号均拒绝（保留单短横 `-label=O'Reilly`）；
-    /// `is_compound_assign`：以 `+`/`:`/`?`/`!` 结尾的复合赋值名（如 `CFLAGS+`），仅在无引号值以 `$'`/`$"` 开头时拒绝（保留 `data-label:=O'Reilly`）。
+    /// `is_shell_opt`：在单元格正文内遇到命令行选项（非表格标签单/双短横如 `-Dlabel`/`--include`，表格标签仅双短横 `--field-separator`），
+    /// 其无引号值遇任意引号均拒绝；单元格外的结构边界处恒为 `false`（保留 `<tr><td --label=O'Reilly>` 等结构标签）；
+    /// `is_compound_assign`：在单元格正文内遇到以 `+`/`:`/`?`/`!` 结尾的复合赋值名（如 `CFLAGS+`），仅在无引号值以 `$'`/`$"` 开头时拒绝。
     BeforeAttrValue {
         empty_ok: bool,
-        is_shell_long_opt: bool,
+        is_shell_opt: bool,
         is_compound_assign: bool,
     },
-    /// `reject_any_quote`：对 `--` 开头长命令行选项拒绝无引号值里的任意引号（含 `--include=prefix'*.txt'`、`--field-separator=$'\t'`）；
-    /// `expect_dollar_quote`：对复合赋值名仅在开头 `$` 后紧跟 `'`/`"`（如 `CFLAGS+=$'-g'`）时拒绝，保留 `<td data-label:=O'Reilly>`。
+    /// `reject_any_quote`：对单元格正文内的命令行选项拒绝无引号值里的任意引号；
+    /// `expect_dollar_quote`：对单元格正文内的复合赋值名仅在开头 `$` 后紧跟 `'`/`"`（如 `CFLAGS+=$'-g'`）时拒绝。
     UnquotedValue {
         reject_any_quote: bool,
         expect_dollar_quote: bool,
@@ -374,6 +375,7 @@ enum TagState {
 fn find_html_tag_end_with_hint(
     chars: &[char],
     open: usize,
+    in_open_cell: bool,
     hint: &mut ScanHint,
 ) -> Option<(usize, bool, bool)> {
     if chars.get(open) != Some(&'<') {
@@ -501,10 +503,16 @@ fn find_html_tag_end_with_hint(
                 }
                 if c == '=' {
                     let attr = &chars[attr_start..j];
+                    let is_shell_opt = in_open_cell
+                        && if is_table_tag {
+                            attr.starts_with(&['-', '-'])
+                        } else {
+                            attr.first() == Some(&'-')
+                        };
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_long_opt: attr.starts_with(&['-', '-']),
-                        is_compound_assign: is_shell_compound_assign_attr(attr),
+                        is_shell_opt,
+                        is_compound_assign: in_open_cell && is_shell_compound_assign_attr(attr),
                     };
                     continue;
                 }
@@ -531,10 +539,16 @@ fn find_html_tag_end_with_hint(
             TagState::AfterAttrName(attr_start, attr_end) => {
                 if c == '=' {
                     let attr = &chars[attr_start..attr_end];
+                    let is_shell_opt = in_open_cell
+                        && if is_table_tag {
+                            attr.starts_with(&['-', '-'])
+                        } else {
+                            attr.first() == Some(&'-')
+                        };
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_long_opt: attr.starts_with(&['-', '-']),
-                        is_compound_assign: is_shell_compound_assign_attr(attr),
+                        is_shell_opt,
+                        is_compound_assign: in_open_cell && is_shell_compound_assign_attr(attr),
                     };
                     continue;
                 }
@@ -559,7 +573,7 @@ fn find_html_tag_end_with_hint(
             }
             TagState::BeforeAttrValue {
                 empty_ok,
-                is_shell_long_opt,
+                is_shell_opt,
                 is_compound_assign,
             } => {
                 if is_html_whitespace(c) {
@@ -591,7 +605,7 @@ fn find_html_tag_end_with_hint(
                 }
                 has_attr_value = true;
                 state = TagState::UnquotedValue {
-                    reject_any_quote: is_shell_long_opt,
+                    reject_any_quote: is_shell_opt,
                     expect_dollar_quote: is_compound_assign && c == '$',
                 };
             }
@@ -783,17 +797,19 @@ pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
     let mut i = 0usize;
     let mut text_start: Option<usize> = None;
     let mut hint = ScanHint::default();
+    let mut tracker = TableCellTracker::default();
 
     while i < chars.len() {
         if chars[i] == '<'
             && let Some((close, self_closing, has_attr_value)) =
-                find_html_tag_end_with_hint(chars, i, &mut hint)
+                find_html_tag_end_with_hint(chars, i, tracker.open_cell().is_some(), &mut hint)
         {
             if let Some(start) = text_start.take() {
                 tokens.push(HtmlToken::Text { start, end: i });
                 token_has_attr_value.push(false);
             }
             let name = parse_tag_name(chars, i, close);
+            tracker.on_tag(&name, self_closing);
             tokens.push(HtmlToken::Tag {
                 open: i,
                 close,
@@ -1121,12 +1137,15 @@ mod tests {
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td style=font-family:'Arial'>字面引号值</td>\
             <td -label=O'Reilly>短横属性无引号值</td>\
+            <td --label=O'Reilly>双短横结构属性</td>\
+            <td data-label:=$'sale'>美元引号结构属性</td>\
             <td data-label:=O'Reilly>带冒号无引号值</td>\
             <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
             <td><ocr-note title=\"source\">A</th/>B</ocr-note></td>\
             <td>sort <input --field-separator=$'\\t' >output</td>\
             <td>sort <tr --field-separator=$'\\t' >output</td>\
             <td>grep <input --include=prefix'*.txt' pattern >output</td>\
+            <td>java <input -Dlabel=prefix'value' Main >output</td>\
             <td>make <input CFLAGS+=$'-g' >output</td>\
             </tr></table>";
         let ex_chars: Vec<char> = extra.chars().collect();
@@ -1148,11 +1167,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 11,
-            "应恰有 11 个 td（表格短横/冒号无引号属性与框架属性均不得丢格或拆出新格）"
+            ex_td_opens, 14,
+            "应恰有 14 个 td（结构边界上的 --/$/冒号属性与框架属性均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 11,
+            ex_td_closes, 14,
             "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
         );
         assert!(
@@ -1175,6 +1194,8 @@ mod tests {
                 "波斯数据属性",
                 "字面引号值",
                 "短横属性无引号值",
+                "双短横结构属性",
+                "美元引号结构属性",
                 "带冒号无引号值",
                 "框架事件",
                 "A",
@@ -1182,6 +1203,7 @@ mod tests {
                 "sort <input --field-separator=$'\\t' >output",
                 "sort <tr --field-separator=$'\\t' >output",
                 "grep <input --include=prefix'*.txt' pattern >output",
+                "java <input -Dlabel=prefix'value' Main >output",
                 "make <input CFLAGS+=$'-g' >output",
             ]
         );
