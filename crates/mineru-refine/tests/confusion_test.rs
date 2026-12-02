@@ -732,3 +732,91 @@ fn feedback_skips_frequency_whitelisted_terms() {
     assert_eq!(result.items, doc);
     assert!(result.report.confusion_fixes.is_empty());
 }
+
+#[test]
+fn table_body_rejects_html_metachar_replacements() {
+    let doc = items_of(json!([{
+        "type": "table",
+        "table_caption": ["表1 指标阈值"],
+        "table_body": "<table><tr><th>指标</th><th>数值</th></tr><tr><td>B类阈值</td><td>10</td></tr></table>",
+        "page_idx": 0,
+        "bbox": [50, 40, 550, 200]
+    }]));
+    // 诱导模型提议把 table_body 中的 'B' 替换为 '<'：即便二次裁决 approve，也必须在结构闸门被拒
+    let decide: Decide = Arc::new(|ch, _| (ch == 'B').then(|| ('<', "尝试写入尖括号".into())));
+    let approve_all: Verify = Arc::new(|_, _| true);
+    let result = run(doc.clone(), confusion_chat(decide, approve_all), on());
+    assert_eq!(
+        result.items, doc,
+        "table_body 不得被写入未转义 HTML 保留字符"
+    );
+    assert!(result.report.confusion_fixes.is_empty());
+    assert!(result.report.confusion_rejected >= 1);
+}
+
+#[test]
+fn table_second_opinion_receives_table_context() {
+    let doc = items_of(json!([{
+        "type": "table",
+        "table_caption": ["表9 季度营收"],
+        "table_body": "<table><thead><tr><th>项目</th><th>数值</th></tr></thead><tbody><tr><td>误差 < 5%</td><td>B1</td></tr></tbody></table>",
+        "page_idx": 0,
+        "bbox": [50, 40, 550, 200]
+    }]));
+    // B -> Q 不在混淆表内，必然触发 verify_out_of_table 二次裁决
+    let saw_table_ctx = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = saw_table_ctx.clone();
+    let call_id = Arc::new(AtomicU64::new(0));
+    let chat: Arc<dyn ChatClient> = Arc::new(FnChat::new(
+        move |messages: &[Message], tools: &Value| -> Result<ChatResult, LlmError> {
+            let n = call_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let content = first_user_content(messages);
+            match tool_name(tools) {
+                "judgeConfusions" => {
+                    let verdicts: Vec<Value> = CAND_RE
+                        .captures_iter(content)
+                        .map(|c| {
+                            let index: u64 = c[1].parse().unwrap();
+                            let ch = c[2].chars().next().unwrap();
+                            if ch == 'B' {
+                                json!({ "index": index, "action": "replace", "replaceWith": "Q", "reason": "季度简写" })
+                            } else {
+                                json!({ "index": index, "action": "keep" })
+                            }
+                        })
+                        .collect();
+                    Ok(tool_reply(
+                        n,
+                        "judgeConfusions",
+                        json!({ "verdicts": verdicts }).to_string(),
+                    ))
+                }
+                "verifyConfusion" => {
+                    if content.contains("表9 季度营收")
+                        && content.contains("数值")
+                        && content.contains("误差 < 5%")
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    Ok(tool_reply(
+                        n,
+                        "verifyConfusion",
+                        json!({ "verdict": "approve", "reason": "带完整表上下文通过" }).to_string(),
+                    ))
+                }
+                other => Err(LlmError(format!("不期望的调用: {other}"))),
+            }
+        },
+    ));
+    let result = run(doc, chat, on());
+    assert!(
+        saw_table_ctx.load(Ordering::SeqCst),
+        "表格二次裁决必须携带表题/列头/同行完整上下文（且保留未转义 `<`）"
+    );
+    assert!(
+        result.items[0]
+            .table_body()
+            .unwrap()
+            .contains("<td>误差 < 5%</td><td>Q1</td>")
+    );
+}

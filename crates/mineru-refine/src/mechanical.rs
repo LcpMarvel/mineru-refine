@@ -29,6 +29,7 @@
 // 在 refine_inner 中先于基线快照执行，出口闸门以"机械清洗后的 items"为基准。
 
 use crate::agent_loop::Logger;
+use crate::html_table::{SENTENCE_END as CELL_SENTENCE_END, TD_TH_CELL as CELL, TR_ROW, glue_for};
 use crate::invariant::{is_js_whitespace, table_shell};
 use crate::types::{RefItem, RemovedSpan};
 use regex::Regex;
@@ -36,15 +37,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
-static TR_ROW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<tr[\s\S]*?</tr>").unwrap());
-static CELL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)(<t[dh][^>]*>)([\s\S]*?)(</t[dh]>)").unwrap());
 static ROWSPAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)rowspan\s*=\s*['"]?([0-9]+)['"]?"#).unwrap());
 static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([$*])").unwrap());
-// 句末标点（含分号）：上一行 cell 以它收尾说明记录完整，不做续行合并
-static CELL_SENTENCE_END: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[。．.!！?？;；…]\s*$").unwrap());
 // cell 内 $...$ 公式 span 与其中的 \命令（伪 LaTeX 剥除用）
 static DOLLAR_SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$([^$\n]+)\$").unwrap());
 static LATEX_CMD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([a-zA-Z]+)").unwrap());
@@ -523,21 +518,6 @@ fn has_rowspan_gt1(s: &str) -> bool {
     ROWSPAN
         .captures_iter(s)
         .any(|c| c[1].parse::<u64>().map(|v| v > 1).unwrap_or(false))
-}
-
-/// 英文断词处补空格（与 ops::glue_for 同逻辑），中文直接拼。
-fn glue_for(head: &str, tail: &str) -> &'static str {
-    let head_ok = head
-        .chars()
-        .last()
-        .map(|c| c.is_ascii_alphanumeric() || c == ',' || c == ';')
-        .unwrap_or(false);
-    let tail_ok = tail
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphanumeric())
-        .unwrap_or(false);
-    if head_ok && tail_ok { " " } else { "" }
 }
 
 struct TableStats {

@@ -271,9 +271,7 @@ const CONTRADICTION_FEEDBACK: &str = "决策矛盾：同一条回复同时调用
 
 // ── 观察工具实现（确定性，只读）──
 
-fn char_prefix(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
+use crate::html_table::char_prefix;
 
 fn fmt_item(r: &RefItem, max_text: usize) -> String {
     let it = &r.item;

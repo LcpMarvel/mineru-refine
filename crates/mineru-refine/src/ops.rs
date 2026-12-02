@@ -2,6 +2,7 @@
 // apply_op_checked 是唯一对外执行入口：执行 + 保真闸 + 几何派生，违反即回滚（丢弃副本）。
 // 参数一律稳定 ID。op 自身参数非法（ID 不存在 / 不相邻 / 不在白名单）直接报错。
 
+use crate::html_table::{KNOWN_HTML_TAG as STRIP_HTML_TAG, glue_for};
 use crate::id::{IdGen, must_index_of_id};
 use crate::invariant::{check_fidelity, is_js_whitespace, non_ws_len, table_rows};
 use crate::types::{
@@ -78,21 +79,6 @@ fn trim_end_ws(s: &str) -> &str {
 
 fn trim_start_ws(s: &str) -> &str {
     s.trim_start_matches(is_js_whitespace)
-}
-
-// 英文断词处补一个空格（空白符在保真白名单内，不计入 C 比对）；中文直接拼。
-fn glue_for(head: &str, tail: &str) -> &'static str {
-    let head_ok = head
-        .chars()
-        .last()
-        .map(|c| c.is_ascii_alphanumeric() || c == ',' || c == ';')
-        .unwrap_or(false);
-    let tail_ok = tail
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphanumeric())
-        .unwrap_or(false);
-    if head_ok && tail_ok { " " } else { "" }
 }
 
 /// 合并类 op 共用的收尾：用 merged 替换 [ia..=ib]，A/B 之间的页面家具原位保留在合并块之后。
@@ -512,12 +498,6 @@ static STRIP_LATEX_BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$[^$\
 static STRIP_LATEX_COMMAND: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\[a-zA-Z]+|[{}]").unwrap());
 static STRIP_ESCAPED_DOLLAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\\$").unwrap());
-static STRIP_HTML_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)</?(?:br|hr|b|i|u|s|em|strong|sub|sup|span|div|p|a|img|font|center|small|big|del|ins|mark|code|pre|table|tbody|thead|tr|td|th)(?:\s[^<>]*)?/?>",
-    )
-    .unwrap()
-});
 
 fn strip_spec(pattern: StripPattern) -> (&'static Regex, fn(&regex::Captures) -> String) {
     match pattern {

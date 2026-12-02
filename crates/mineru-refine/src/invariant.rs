@@ -3,9 +3,7 @@
 // 每个 op 后调用一次（违反→回滚），出口处对整篇再调用一次（违反→fail-open）。
 
 use crate::types::{MineruItem, RefItem};
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
 
 /// JS 正则 `\s` 的语义（TS 版的保真白名单按它定义）：Unicode 空白 + U+FEFF（BOM），
 /// 但不含 U+0085（NEL，Rust is_whitespace 含它而 JS \s 不含）。
@@ -72,8 +70,7 @@ pub fn check_char_subset(before: &[&MineruItem], after: &[&MineruItem]) -> Fidel
     Ok(())
 }
 
-static TR_ROW: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<tr[\s\S]*?</tr>").expect("TR_ROW 正则非法"));
+use crate::html_table::{TR_ROW, char_prefix};
 
 /// table_body 的 `<tr>…</tr>` 行序列（MinerU 表格不嵌套，非贪婪匹配安全）。
 pub fn table_rows(body: &str) -> Vec<&str> {
@@ -93,10 +90,6 @@ fn take_from_pool(pool: &mut HashMap<String, u64>, key: &str) -> bool {
         }
         _ => false,
     }
-}
-
-fn char_prefix(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
 }
 
 /// 未被 drop 的 table_body 逐字节相等（多重集 ⊆）；唯一例外是 mergeTable 产物——

@@ -15,7 +15,10 @@ macro_rules! re {
     };
 }
 
-re!(SENTENCE_END, r"[。．.!！?？;；…]\s*$");
+use crate::html_table::{
+    KNOWN_HTML_TAG as HTML_TAG, SENTENCE_END, TD_TH_OPEN as TD_TH, char_prefix,
+};
+
 // 列表项特征开头：-、•、①…⑳、(1)等。列表行天然无句末标点，跨页相邻也绝不能 merge（会把多个列表项粘成一行）
 re!(BULLET_START, r"^\s*[-–—•·●○◦▪‣*①-⑳]");
 // 标题/编号特征开头：第X章/节/条、1. / 1.2 / (一) / 一、 等
@@ -41,11 +44,6 @@ re!(
 );
 // 孤立的 \$ 转义（如「\$APPEALS」工具名）：成对 $ 的 LATEX 规则不命中，需单独探测
 re!(ESCAPED_DOLLAR, r"\\\$");
-// 只认已知 HTML 标签名：宽泛的 /<[^>]+>/ 会把正文里的「<MB-ZZ-155 部门OGSMT>」这类表单引用误判成标签（真实数据踩过）
-re!(
-    HTML_TAG,
-    r"(?i)</?(?:br|hr|b|i|u|s|em|strong|sub|sup|span|div|p|a|img|font|center|small|big|del|ins|mark|code|pre|table|tbody|thead|tr|td|th)(?:\s[^<>]*)?/?>"
-);
 re!(
     GIANT_HEADING_HIT,
     r"(?:^|\n)\s*(?:[0-9]+(?:\.[0-9]+)*[.、\s]|第\s*[0-9一二三四五六七八九十百]+\s*[章节条款])"
@@ -172,10 +170,6 @@ fn suspect(kind: SuspectKind, item_id: &str, evidence: String, has_op: bool) -> 
         evidence,
         has_op,
     }
-}
-
-fn char_prefix(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
 }
 
 fn char_suffix(s: &str, n: usize) -> String {
@@ -837,8 +831,6 @@ pub fn detect(items: &[RefItem]) -> Vec<WorkItem> {
 
     out
 }
-
-re!(TD_TH, r"(?i)<t[dh]");
 
 /// 当前被标为 page_artifact / empty_table 的 id 集（drop 白名单的第二道保险）。
 pub fn droppable_ids(worklist: &[WorkItem]) -> HashSet<String> {

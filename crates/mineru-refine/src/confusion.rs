@@ -241,87 +241,57 @@ struct TableNode {
 }
 
 /// 对 MinerU 生成的表格 HTML 做词法切分：标签骨架与文本节点分离。
-/// 只认 td/th 单元格内的文本；行列号随 tr/td 推进。畸形 HTML（乱码表常见）
-/// 不 panic：单元格外的散落文本直接忽略（不扫描 = 不替换 = 原样保留）。
+/// 只认 td/th 单元格内的文本；行列号随 tr/td 推进。畸形 HTML（乱码表常见）与
+/// 单元格里的未转义 `<`（如 `误差 < 5%`）均容错不 panic：单元格外的散落文本直接忽略。
 fn parse_table_nodes(s: &str) -> (Vec<TableNode>, Vec<Vec<String>>) {
+    use crate::html_table::{HtmlToken, scan_html_tokens};
+
     let chars: Vec<char> = s.chars().collect();
+    let tokens = scan_html_tokens(&chars);
     let mut nodes: Vec<TableNode> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut in_tag = false;
-    let mut tag = String::new();
     let mut in_cell = false;
-    let mut run: Vec<char> = Vec::new();
-    let mut run_start = 0usize;
 
-    let mut flush_run = |run: &mut Vec<char>, run_start: usize, rows: &mut Vec<Vec<String>>| {
-        if run.is_empty() {
-            return;
-        }
-        let row = rows.len() - 1;
-        let col = rows[row].len() - 1;
-        let cell = &mut rows[row][col];
-        let prefix_in_cell = cell.chars().count();
-        cell.push_str(&run.iter().collect::<String>());
-        nodes.push(TableNode {
-            pos: TablePos {
-                base: run_start,
-                row,
-                col,
-                prefix_in_cell,
-            },
-            chars: std::mem::take(run),
-        });
-    };
-
-    for (i, &c) in chars.iter().enumerate() {
-        if in_tag {
-            if c == '>' {
-                in_tag = false;
-                // 标签名：开头的 '/'+字母段（"td rowspan=1" → "td"，"/td" → "/td"）
-                let name: String = tag
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                match name.as_str() {
-                    "tr" => {
-                        rows.push(Vec::new());
-                        in_cell = false;
-                    }
-                    "td" | "th" => {
-                        if rows.is_empty() {
-                            rows.push(Vec::new()); // 缺 <tr> 的畸形表
-                        }
-                        rows.last_mut().unwrap().push(String::new());
-                        in_cell = true;
-                    }
-                    "/td" | "/th" => in_cell = false,
-                    _ => {} // table/tbody/br/… 不影响行列结构（br 只是切断文本节点）
+    for tok in tokens {
+        match tok {
+            HtmlToken::Tag {
+                name, self_closing, ..
+            } => match name.as_str() {
+                "tr" => {
+                    rows.push(Vec::new());
+                    in_cell = false;
                 }
-            } else {
-                tag.push(c);
+                "td" | "th" => {
+                    if rows.is_empty() {
+                        rows.push(Vec::new()); // 缺 <tr> 的畸形表
+                    }
+                    rows.last_mut().unwrap().push(String::new());
+                    in_cell = !self_closing;
+                }
+                "/td" | "/th" | "/tr" | "/table" | "/tbody" | "/thead" => in_cell = false,
+                _ => {} // table/tbody/br/… 不影响行列结构（br 只是切断文本节点）
+            },
+            HtmlToken::Text { start, end } => {
+                if !in_cell || start >= end {
+                    continue;
+                }
+                let row = rows.len() - 1;
+                let col = rows[row].len() - 1;
+                let cell = &mut rows[row][col];
+                let prefix_in_cell = cell.chars().count();
+                let seg = &chars[start..end];
+                cell.extend(seg.iter());
+                nodes.push(TableNode {
+                    pos: TablePos {
+                        base: start,
+                        row,
+                        col,
+                        prefix_in_cell,
+                    },
+                    chars: seg.to_vec(),
+                });
             }
-            continue;
         }
-        if c == '<' {
-            if in_cell {
-                flush_run(&mut run, run_start, &mut rows);
-            }
-            run.clear();
-            in_tag = true;
-            tag.clear();
-            continue;
-        }
-        if in_cell {
-            if run.is_empty() {
-                run_start = i;
-            }
-            run.push(c);
-        }
-    }
-    if in_cell {
-        flush_run(&mut run, run_start, &mut rows); // 没闭合的畸形表也收尾
     }
     (nodes, rows)
 }
@@ -380,9 +350,7 @@ struct Proposal {
 
 // ── 频率统计 ──
 
-fn is_hanzi(c: char) -> bool {
-    matches!(c, '\u{4e00}'..='\u{9fff}')
-}
+use crate::html_table::is_hanzi;
 
 /// 拉丁/数字 token（连续 [A-Za-z0-9] 段）及其起始字符偏移。
 /// 只收 ≥4 字符、至多 1 个数字的 token：纯数字/短编号（年份、序号）天然多变体，
@@ -889,6 +857,18 @@ pub async fn fix_confusions(
         if p.after == before {
             return false; // replace 成同字符 = 无操作，静默丢弃不计 rejected
         }
+        if matches!(units[cand.unit].field, Field::TableBody)
+            && matches!(p.after, '<' | '>' | '&')
+        {
+            outcome.rejected += 1;
+            log(&format!(
+                "混淆层：{} 字符 {} 提案替换为 HTML 保留字符「{}」，拒绝（避免破坏 table_body 结构）",
+                units[cand.unit].field.name(),
+                cand.offset,
+                p.after
+            ));
+            return false;
+        }
         if !seen_pos.insert((cand.unit, cand.offset)) {
             outcome.rejected += 1;
             log(&format!(
@@ -984,7 +964,10 @@ pub async fn fix_confusions(
             let cand = &cands[p.cand];
             let unit = &units[cand.unit];
             let before = unit.chars[cand.offset];
-            let context = context_window(&unit.chars, cand.offset);
+            let context = match &unit.table {
+                Some(pos) => table_context(&table_ctx[&unit.item_idx], pos, cand.offset),
+                None => context_window(&unit.chars, cand.offset),
+            };
             verify_out_of_table(
                 chat.clone(),
                 before,

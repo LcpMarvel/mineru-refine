@@ -14,6 +14,7 @@ pub mod detect;
 pub mod extrachar;
 pub mod garbled;
 pub mod genai_llm;
+pub(crate) mod html_table;
 pub mod id;
 pub mod invariant;
 pub mod llm;

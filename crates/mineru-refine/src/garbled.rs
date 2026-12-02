@@ -24,6 +24,7 @@
 // 阈值按 test_data 三份真实文档标定：乱码表 0.46，最差正常表 0.61，取 0.55。
 
 use crate::agent_loop::Logger;
+use crate::html_table::{HtmlToken, is_hanzi, scan_html_tokens};
 use crate::llm::{LoadImage, VisionClient};
 use crate::types::{RefItem, RemovedSpan, TableCellRewrite, TokenUsage};
 use futures::StreamExt;
@@ -58,10 +59,6 @@ static CN_WORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect()
 });
-
-fn is_hanzi(c: char) -> bool {
-    matches!(c, '\u{4e00}'..='\u{9fff}')
-}
 
 /// 对文本里长度 ≥2 的汉字段做正向最大匹配（4→3→2），
 /// 返回 (汉字段总字符数, 被词典词覆盖的字符数)。
@@ -138,34 +135,30 @@ pub(crate) struct Cell {
     pub text: String,
 }
 
-/// 词法切分 table_body 出单元格区间。畸形 HTML 不 panic：
+/// 词法切分 table_body 出单元格区间。畸形 HTML 不 panic，保留 `误差 < 5%` 等未转义 `<`：
 /// 单元格外的散落文本忽略，未闭合的末尾单元格在串尾收口。
 pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
     let chars: Vec<char> = s.chars().collect();
+    let tokens = scan_html_tokens(&chars);
     let mut cells: Vec<Cell> = Vec::new();
-    let mut in_tag = false;
-    let mut tag = String::new();
-    let mut tag_open = 0usize; // 当前标签 '<' 的偏移
     let mut row = 0usize;
     let mut col_in_row = 0usize;
     let mut seen_tr = false;
     // 打开中的单元格：(row, col, start, text)
     let mut open: Option<(usize, usize, usize, String)> = None;
 
-    for (i, &c) in chars.iter().enumerate() {
-        if in_tag {
-            if c == '>' {
-                in_tag = false;
-                let name: String = tag
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
-                    .collect::<String>()
-                    .to_ascii_lowercase();
+    for tok in tokens {
+        match tok {
+            HtmlToken::Tag {
+                open: tag_open,
+                close: tag_close,
+                name,
+                self_closing,
+            } => {
                 // td/th/tr/对应闭合/table 闭合都终结当前单元格；<br> 等内层标签不终结
                 let closes = matches!(
                     name.as_str(),
-                    "td" | "th" | "/td" | "/th" | "tr" | "/tr" | "/table" | "/tbody"
+                    "td" | "th" | "/td" | "/th" | "tr" | "/tr" | "/table" | "/tbody" | "/thead"
                 );
                 if closes && let Some((r, cl, start, text)) = open.take() {
                     cells.push(Cell {
@@ -185,24 +178,27 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                         col_in_row = 0;
                     }
                     "td" | "th" => {
-                        open = Some((row, col_in_row, i + 1, String::new()));
+                        if self_closing {
+                            cells.push(Cell {
+                                row,
+                                col: col_in_row,
+                                start: tag_close + 1,
+                                end: tag_close + 1,
+                                text: String::new(),
+                            });
+                        } else {
+                            open = Some((row, col_in_row, tag_close + 1, String::new()));
+                        }
                         col_in_row += 1;
                     }
                     _ => {}
                 }
-            } else {
-                tag.push(c);
             }
-            continue;
-        }
-        if c == '<' {
-            in_tag = true;
-            tag.clear();
-            tag_open = i;
-            continue;
-        }
-        if let Some((_, _, _, text)) = &mut open {
-            text.push(c);
+            HtmlToken::Text { start, end } => {
+                if let Some((_, _, _, text)) = &mut open {
+                    text.extend(&chars[start..end]);
+                }
+            }
         }
     }
     if let Some((r, cl, start, text)) = open.take() {
