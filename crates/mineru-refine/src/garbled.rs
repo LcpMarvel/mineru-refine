@@ -408,8 +408,14 @@ pub async fn rewrite_garbled_tables(
                 continue;
             }
         };
-        outcome.usage.prompt += transcription.usage.prompt_tokens;
-        outcome.usage.completion += transcription.usage.completion_tokens;
+        outcome.usage.prompt = outcome
+            .usage
+            .prompt
+            .saturating_add(transcription.usage.prompt_tokens);
+        outcome.usage.completion = outcome
+            .usage
+            .completion
+            .saturating_add(transcription.usage.completion_tokens);
         if transcription.invalid > 0 {
             outcome.rejected += transcription.invalid;
             log(&format!(

@@ -54,6 +54,96 @@ pub struct Usage {
     pub completion_tokens: u64,
 }
 
+/// 从 JSON `Value` 提取非负整数计数：
+/// 除原生 `u64` 外，也兼容 napi-rs 把 `>= 2^32` 的 JS 安全整数转为整数值 `f64`（如 `4294967296.0`）的桥接表示，
+/// 仍严格拒绝小数（`1.5`）、负数、超过 JS `Number.MAX_SAFE_INTEGER` 的浮点以及 `null`/字符串/布尔值。
+fn json_value_as_u64(v: &Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    let f = v.as_f64()?;
+    const MAX_SAFE_INT_F64: f64 = ((1u64 << 53) - 1) as f64;
+    if f.is_finite() && (0.0..=MAX_SAFE_INT_F64).contains(&f) && f.fract() == 0.0 {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+/// JSON/JS 回调侧的 `Usage` 线格式：严格要求 JSON 对象（拒绝数组/标量）；
+/// 同时接受 snake_case 与 camelCase 键名；规范 snake_case 出现时严格校验为非负整数
+/// （显式 `null`/非法类型直接报错，不回退到 camelCase），规范键缺失时才以 camelCase 尽力兜底。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UsageDto(pub Usage);
+
+impl<'de> Deserialize<'de> for UsageDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UsageVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UsageVisitor {
+            type Value = UsageDto;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a usage JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut prompt_tokens: Option<u64> = None;
+                let mut prompt_tokens_camel: Option<u64> = None;
+                let mut completion_tokens: Option<u64> = None;
+                let mut completion_tokens_camel: Option<u64> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "prompt_tokens" => {
+                            if prompt_tokens.is_some() {
+                                return Err(serde::de::Error::duplicate_field("prompt_tokens"));
+                            }
+                            let v: Value = map.next_value()?;
+                            prompt_tokens = Some(json_value_as_u64(&v).ok_or_else(|| {
+                                serde::de::Error::custom("prompt_tokens 必须是非负整数")
+                            })?);
+                        }
+                        "promptTokens" => {
+                            let v: Value = map.next_value()?;
+                            prompt_tokens_camel = json_value_as_u64(&v);
+                        }
+                        "completion_tokens" => {
+                            if completion_tokens.is_some() {
+                                return Err(serde::de::Error::duplicate_field("completion_tokens"));
+                            }
+                            let v: Value = map.next_value()?;
+                            completion_tokens = Some(json_value_as_u64(&v).ok_or_else(|| {
+                                serde::de::Error::custom("completion_tokens 必须是非负整数")
+                            })?);
+                        }
+                        "completionTokens" => {
+                            let v: Value = map.next_value()?;
+                            completion_tokens_camel = json_value_as_u64(&v);
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                Ok(UsageDto(Usage {
+                    prompt_tokens: prompt_tokens.or(prompt_tokens_camel).unwrap_or(0),
+                    completion_tokens: completion_tokens.or(completion_tokens_camel).unwrap_or(0),
+                }))
+            }
+        }
+
+        deserializer.deserialize_map(UsageVisitor)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct AssistantMessage {
     #[serde(default)]
@@ -554,4 +644,627 @@ pub fn parse_json_safe(input: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str(&repaired.json).ok()
+}
+
+// ── FFI 绑定共用 DTO（JS / Python 逃生口回调反序列化）──
+
+/// 区分「字段未出现 (`None`)」与「字段显式为 `null` (`Some(None)`)」或有值 (`Some(Some(T))`)。
+fn deserialize_present<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// 严格要求 JSON 对象（拒绝数组按位置元组反序列化与标量）。
+fn deserialize_object_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ObjectOnlyVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectOnlyVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectOnlyVisitor(std::marker::PhantomData))
+}
+
+/// 仅在回调边界生效的对象限定 DTO，保持核心类型 `ToolCall` / `ToolCallFunction` / `AssistantMessage`
+/// 的标准 Serde 行为（兼容 bincode 等位置编码格式）。
+#[derive(Debug)]
+struct ToolCallFunctionDto {
+    name: String,
+    arguments: String,
+}
+
+impl<'de> Deserialize<'de> for ToolCallFunctionDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            name: String,
+            arguments: String,
+        }
+        let raw: Raw = deserialize_object_only(deserializer)?;
+        Ok(Self {
+            name: raw.name,
+            arguments: raw.arguments,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ToolCallDto {
+    id: String,
+    call_type: String,
+    function: ToolCallFunctionDto,
+}
+
+impl<'de> Deserialize<'de> for ToolCallDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            id: String,
+            #[serde(rename = "type")]
+            call_type: String,
+            function: ToolCallFunctionDto,
+        }
+        let raw: Raw = deserialize_object_only(deserializer)?;
+        Ok(Self {
+            id: raw.id,
+            call_type: raw.call_type,
+            function: raw.function,
+        })
+    }
+}
+
+impl From<ToolCallDto> for ToolCall {
+    fn from(dto: ToolCallDto) -> Self {
+        Self {
+            id: dto.id,
+            call_type: dto.call_type,
+            function: ToolCallFunction {
+                name: dto.function.name,
+                arguments: dto.function.arguments,
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AssistantMessageDto {
+    content: Option<String>,
+    tool_calls: Option<Vec<ToolCallDto>>,
+}
+
+impl<'de> Deserialize<'de> for AssistantMessageDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            content: Option<String>,
+            #[serde(default, alias = "toolCalls")]
+            tool_calls: Option<Vec<ToolCallDto>>,
+        }
+        let raw: Raw = deserialize_object_only(deserializer)?;
+        Ok(Self {
+            content: raw.content,
+            tool_calls: raw.tool_calls,
+        })
+    }
+}
+
+impl From<AssistantMessageDto> for AssistantMessage {
+    fn from(dto: AssistantMessageDto) -> Self {
+        Self {
+            content: dto.content,
+            tool_calls: dto
+                .tool_calls
+                .map(|v| v.into_iter().map(ToolCall::from).collect()),
+        }
+    }
+}
+
+/// JSON/JS 侧 chat 回调返回值：同时兼容文档所示的嵌套形态 `{ message: { content?, tool_calls? }, ... }`
+/// 与扁平形态 `{ content?, tool_calls?/toolCalls?, finishReason?, usage? }`。
+/// 严格要求顶层与嵌套对象均为 JSON 对象（拒绝数组/标量）；若顶层出现任意扁平字段（含显式 `null` 或 `[]`），
+/// 整条按扁平形态处理，绝不执行附带诊断用的嵌套 `message.tool_calls`；无扁平字段时若出现 `message`，
+/// 则必须为合法对象，绝不把畸形 `{ message: [] }` / `{ message: null }` 静默当成空响应。
+#[derive(Debug)]
+pub struct ChatReplyDto {
+    pub message: Option<Option<Value>>,
+    pub content: Option<Option<String>>,
+    pub tool_calls: Option<Option<Vec<ToolCall>>>,
+    pub finish_reason: String,
+    pub usage: Option<UsageDto>,
+}
+
+impl<'de> Deserialize<'de> for ChatReplyDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default, deserialize_with = "deserialize_present")]
+            message: Option<Option<Value>>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            content: Option<Option<String>>,
+            #[serde(default, alias = "toolCalls", deserialize_with = "deserialize_present")]
+            tool_calls: Option<Option<Vec<ToolCallDto>>>,
+            #[serde(default, alias = "finishReason")]
+            finish_reason: String,
+            #[serde(default)]
+            usage: Option<UsageDto>,
+        }
+        let raw: Raw = deserialize_object_only(deserializer)?;
+        Ok(Self {
+            message: raw.message,
+            content: raw.content,
+            tool_calls: raw
+                .tool_calls
+                .map(|opt| opt.map(|v| v.into_iter().map(ToolCall::from).collect())),
+            finish_reason: raw.finish_reason,
+            usage: raw.usage,
+        })
+    }
+}
+
+impl ChatReplyDto {
+    pub fn into_chat_result(self) -> Result<ChatResult, LlmError> {
+        // 扁平与嵌套二选一、绝不混拼：以字段是否出现在顶层为准（`content: null` /
+        // `tool_calls: null` / `tool_calls: []` 都视为显式扁平响应）。
+        let has_flat = self.content.is_some() || self.tool_calls.is_some();
+        let flat = AssistantMessage {
+            content: self.content.flatten(),
+            tool_calls: self.tool_calls.flatten(),
+        };
+        let message = if has_flat {
+            flat
+        } else if let Some(opt_v) = self.message {
+            let Some(v) = opt_v else {
+                return Err(LlmError(
+                    "chat 回调 message 字段必须是非空 JSON 对象".into(),
+                ));
+            };
+            serde_json::from_value::<AssistantMessageDto>(v)
+                .map_err(|e| LlmError(format!("chat 回调 message 字段非法: {e}")))?
+                .into()
+        } else {
+            flat
+        };
+        Ok(ChatResult {
+            message,
+            finish_reason: self.finish_reason,
+            usage: self.usage.unwrap_or_default().0,
+        })
+    }
+}
+
+/// 视觉拆表裁决回调返回值：`{ verdict: "merge"|"dismiss", reason?, usage? }`（严格要求 JSON 对象）。
+#[derive(Debug)]
+pub struct VerdictDto {
+    pub verdict: String,
+    pub reason: String,
+    pub usage: Option<UsageDto>,
+}
+
+impl<'de> Deserialize<'de> for VerdictDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            verdict: String,
+            #[serde(default)]
+            reason: String,
+            #[serde(default)]
+            usage: Option<UsageDto>,
+        }
+        let raw: Raw = deserialize_object_only(deserializer)?;
+        Ok(Self {
+            verdict: raw.verdict,
+            reason: raw.reason,
+            usage: raw.usage,
+        })
+    }
+}
+
+impl VerdictDto {
+    pub fn into_verdict(self) -> Result<SplitTableVerdict, LlmError> {
+        if self.verdict != "merge" && self.verdict != "dismiss" {
+            return Err(LlmError(format!(
+                "verdict 必须是 merge/dismiss: {}",
+                self.verdict
+            )));
+        }
+        Ok(SplitTableVerdict {
+            merge: self.verdict == "merge",
+            reason: self.reason,
+            usage: self.usage.unwrap_or_default().0,
+        })
+    }
+}
+
+fn deserialize_usize_compat<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Value::deserialize(deserializer)?;
+    let u = json_value_as_u64(&v)
+        .ok_or_else(|| serde::de::Error::custom("单元格坐标必须是非负整数"))?;
+    usize::try_from(u).map_err(|_| serde::de::Error::custom("单元格坐标超出 usize 范围"))
+}
+
+/// 视觉重转写回调单元格条目（严格要求 JSON 对象；兼容 napi 桥接 >= 2^32 的 JS 安全整数坐标）。
+#[derive(Debug)]
+pub struct CellDto {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+}
+
+impl<'de> Deserialize<'de> for CellDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(deserialize_with = "deserialize_usize_compat")]
+            row: usize,
+            #[serde(deserialize_with = "deserialize_usize_compat")]
+            col: usize,
+            text: String,
+        }
+        let raw: Raw = deserialize_object_only(deserializer)?;
+        Ok(Self {
+            row: raw.row,
+            col: raw.col,
+            text: raw.text,
+        })
+    }
+}
+
+/// 视觉重转写回调返回值：`{ cells?: [{ row, col, text }], usage? }`（严格要求 JSON 对象）。
+#[derive(Debug, Default)]
+pub struct TranscribeDto {
+    pub cells: Vec<CellDto>,
+    pub usage: Option<UsageDto>,
+}
+
+impl<'de> Deserialize<'de> for TranscribeDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            cells: Vec<CellDto>,
+            #[serde(default)]
+            usage: Option<UsageDto>,
+        }
+        let raw: Raw = deserialize_object_only(deserializer)?;
+        Ok(Self {
+            cells: raw.cells,
+            usage: raw.usage,
+        })
+    }
+}
+
+impl TranscribeDto {
+    pub fn into_transcription(self) -> TableTranscription {
+        TableTranscription {
+            cells: self
+                .cells
+                .into_iter()
+                .map(|c| TranscribedCell {
+                    row: c.row,
+                    col: c.col,
+                    text: c.text,
+                })
+                .collect(),
+            invalid: 0,
+            usage: self.usage.unwrap_or_default().0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chat_reply_dto_accepts_nested_and_flat_shapes() {
+        // 文档所示的嵌套形态（含 camelCase usage / finishReason）
+        let nested: ChatReplyDto = serde_json::from_value(json!({
+            "message": {
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "drop", "arguments": "{\"id\":\"it_0002\"}" }
+                }]
+            },
+            "finishReason": "tool_calls",
+            "usage": { "promptTokens": 120, "completionTokens": 15 }
+        }))
+        .unwrap();
+        let res = nested.into_chat_result().unwrap();
+        assert_eq!(res.finish_reason, "tool_calls");
+        assert_eq!(res.usage.prompt_tokens, 120);
+        assert_eq!(res.usage.completion_tokens, 15);
+        assert_eq!(res.message.tool_calls.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            res.message.tool_calls.as_ref().unwrap()[0].function.name,
+            "drop"
+        );
+
+        // 扁平形态（含 toolCalls 驼峰、双拼写共存且未使用别名带非法类型时仍以规范 snake_case 为准）
+        let flat: ChatReplyDto = serde_json::from_value(json!({
+            "content": "ok",
+            "toolCalls": [{
+                "id": "call_2",
+                "type": "function",
+                "function": { "name": "dismiss", "arguments": "{\"id\":\"it_0001\",\"reason\":\"ok\"}" }
+            }],
+            "finish_reason": "stop",
+            "usage": { "prompt_tokens": 50, "promptTokens": "50", "completion_tokens": 8, "completionTokens": "8" }
+        }))
+        .unwrap();
+        let res = flat.into_chat_result().unwrap();
+        assert_eq!(res.message.content.as_deref(), Some("ok"));
+        assert_eq!(res.message.tool_calls.as_ref().unwrap().len(), 1);
+        assert_eq!(res.usage.prompt_tokens, 50);
+        assert_eq!(res.usage.completion_tokens, 8);
+
+        // 顶层显式传 `tool_calls: []` 时以顶层为准，不执行附带元数据 `message.tool_calls`
+        let explicit_empty: ChatReplyDto = serde_json::from_value(json!({
+            "tool_calls": [],
+            "message": {
+                "tool_calls": [{
+                    "id": "raw",
+                    "type": "function",
+                    "function": { "name": "drop", "arguments": "{\"id\":\"it_0002\"}" }
+                }]
+            }
+        }))
+        .unwrap();
+        assert!(
+            explicit_empty
+                .into_chat_result()
+                .unwrap()
+                .message
+                .tool_calls
+                .unwrap()
+                .is_empty()
+        );
+
+        // 扁平形态同时带字符串 message 元数据或空 tool_calls 的 message 对象：保留顶层 tool_calls
+        let with_meta: ChatReplyDto = serde_json::from_value(json!({
+            "content": null,
+            "tool_calls": [{
+                "id": "call_3",
+                "type": "function",
+                "function": { "name": "drop", "arguments": "{\"id\":\"it_0002\"}" }
+            }],
+            "message": "done"
+        }))
+        .unwrap();
+        assert_eq!(
+            with_meta
+                .into_chat_result()
+                .unwrap()
+                .message
+                .tool_calls
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let with_empty_msg: ChatReplyDto = serde_json::from_value(json!({
+            "content": null,
+            "tool_calls": [{
+                "id": "call_4",
+                "type": "function",
+                "function": { "name": "drop", "arguments": "{\"id\":\"it_0002\"}" }
+            }],
+            "message": { "role": "assistant", "content": null, "tool_calls": [] }
+        }))
+        .unwrap();
+        assert_eq!(
+            with_empty_msg
+                .into_chat_result()
+                .unwrap()
+                .message
+                .tool_calls
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 顶层只给 content（省略 tool_calls）+ 附带诊断 message.tool_calls：按扁平处理，绝不执行嵌套调用
+        let flat_content_only: ChatReplyDto = serde_json::from_value(json!({
+            "content": "filtered",
+            "message": {
+                "tool_calls": [{
+                    "id": "raw",
+                    "type": "function",
+                    "function": { "name": "drop", "arguments": "{\"id\":\"it_0002\"}" }
+                }]
+            },
+            "usage": { "promptTokens": "12" }
+        }))
+        .unwrap();
+        let res = flat_content_only.into_chat_result().unwrap();
+        assert_eq!(res.message.content.as_deref(), Some("filtered"));
+        assert!(res.message.tool_calls.is_none());
+        assert_eq!(res.usage.prompt_tokens, 0);
+
+        // 顶层显式给 `content: null` / `tool_calls: null` + 附带诊断 message：按扁平处理，不执行嵌套调用
+        let flat_null: ChatReplyDto = serde_json::from_value(json!({
+            "content": null,
+            "tool_calls": null,
+            "message": {
+                "tool_calls": [{
+                    "id": "raw",
+                    "type": "function",
+                    "function": { "name": "drop", "arguments": "{\"id\":\"it_0002\"}" }
+                }]
+            }
+        }))
+        .unwrap();
+        let res = flat_null.into_chat_result().unwrap();
+        assert!(res.message.content.is_none());
+        assert!(res.message.tool_calls.is_none());
+
+        // 纯嵌套形态但字段畸形（无顶层兜底）→ 返回 Err 而非静默变成 llm_no_tool_call
+        let bad_nested: ChatReplyDto = serde_json::from_value(json!({
+            "message": {
+                "tool_calls": [{
+                    "id": "call_5",
+                    "type": "function",
+                    "function": { "name": "drop", "arguments": { "id": "it_0002" } }
+                }]
+            }
+        }))
+        .unwrap();
+        assert!(bad_nested.into_chat_result().is_err());
+    }
+
+    #[test]
+    fn verdict_dto_validates_enum() {
+        let ok: VerdictDto = serde_json::from_value(json!({
+            "verdict": "merge",
+            "reason": "同列网格",
+            "usage": { "promptTokens": 10 }
+        }))
+        .unwrap();
+        let v = ok.into_verdict().unwrap();
+        assert!(v.merge);
+        assert_eq!(v.usage.prompt_tokens, 10);
+
+        let bad: VerdictDto = serde_json::from_value(json!({ "verdict": "maybe" })).unwrap();
+        assert!(bad.into_verdict().is_err());
+    }
+
+    #[test]
+    fn ffi_dtos_reject_arrays_and_null_canonical_usage() {
+        // 拒绝数组按位置反序列化为结构体
+        assert!(serde_json::from_value::<ChatReplyDto>(json!([])).is_err());
+        assert!(
+            serde_json::from_value::<ChatReplyDto>(json!([{
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": { "name": "drop", "arguments": "{\"id\":\"it_0002\"}" }
+                }]
+            }]))
+            .is_err()
+        );
+        assert!(serde_json::from_value::<VerdictDto>(json!(["merge"])).is_err());
+        assert!(serde_json::from_value::<TranscribeDto>(json!([])).is_err());
+        assert!(serde_json::from_value::<UsageDto>(json!([10, 20])).is_err());
+
+        // 规范键显式为 null 时严格拒绝，绝不静默回退到 camelCase
+        assert!(
+            serde_json::from_value::<UsageDto>(json!({
+                "prompt_tokens": null,
+                "promptTokens": 5
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<UsageDto>(json!({
+                "completion_tokens": null,
+                "completionTokens": 3
+            }))
+            .is_err()
+        );
+        // 规范键缺失时才用 camelCase；usage 整体为 null 视作默认零统计
+        let ok: ChatReplyDto = serde_json::from_value(json!({
+            "content": "ok",
+            "usage": null
+        }))
+        .unwrap();
+        assert_eq!(ok.into_chat_result().unwrap().usage.prompt_tokens, 0);
+
+        // 嵌套 message 里的位置数组形 tool_calls / function 也必须拒绝
+        let arr_tool: ChatReplyDto = serde_json::from_value(json!({
+            "message": {
+                "tool_calls": [["c1", "function", ["drop", "{\"id\":\"it_0002\"}"]]]
+            }
+        }))
+        .unwrap();
+        assert!(arr_tool.into_chat_result().is_err());
+        assert!(
+            serde_json::from_value::<ChatReplyDto>(json!({
+                "tool_calls": [["c1", "function", ["drop", "{\"id\":\"it_0002\"}"]]]
+            }))
+            .is_err()
+        );
+        assert!(serde_json::from_value::<CellDto>(json!([0, 0, "x"])).is_err());
+        let big_cell_res = serde_json::from_value::<CellDto>(json!({
+            "row": 4_294_967_296.0_f64,
+            "col": 1,
+            "text": "ok"
+        }));
+        if let Ok(expected) = usize::try_from(4_294_967_296_u64) {
+            assert_eq!(big_cell_res.unwrap().row, expected);
+        } else {
+            assert!(big_cell_res.is_err());
+        }
+        assert!(
+            serde_json::from_value::<CellDto>(json!({ "row": 1.5, "col": 0, "text": "x" }))
+                .is_err()
+        );
+
+        // napi 桥接 >= 2^32 的 JS 安全整数会以 f64 整数形式传入，UsageDto 应完整保留；小数仍拒绝
+        let big_u: UsageDto = serde_json::from_value(json!({
+            "promptTokens": 4_294_967_296.0_f64,
+            "completion_tokens": 9_007_199_254_740_991.0_f64
+        }))
+        .unwrap();
+        assert_eq!(big_u.0.prompt_tokens, 4_294_967_296);
+        assert_eq!(big_u.0.completion_tokens, 9_007_199_254_740_991);
+        assert!(serde_json::from_value::<UsageDto>(json!({ "prompt_tokens": 1.5 })).is_err());
+
+        // 无扁平字段时，畸形 message（数组 / null / 标量）必须返回 Err，绝不静默当成空响应
+        for bad_msg in [json!([]), json!(null), json!("bad"), json!(123)] {
+            let reply: ChatReplyDto =
+                serde_json::from_value(json!({ "message": bad_msg })).unwrap();
+            assert!(reply.into_chat_result().is_err());
+        }
+
+        // 核心公开类型 ToolCall 仍保留默认 Serde 行为（兼容位置编码格式）
+        let tc: ToolCall =
+            serde_json::from_value(json!(["c1", "function", ["drop", "{}"]])).unwrap();
+        assert_eq!(tc.id, "c1");
+        assert_eq!(tc.function.name, "drop");
+    }
 }

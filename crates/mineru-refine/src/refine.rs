@@ -137,6 +137,16 @@ pub fn clear_refine_cache() {
     CACHE.lock().unwrap().clear();
 }
 
+/// 按 `model_config.vision` 或环境变量构造默认视觉客户端（供核心与绑定层复用）。
+pub fn build_default_vision(
+    model_config: Option<&crate::genai_llm::ModelConfig>,
+) -> Result<Arc<dyn VisionClient>, LlmError> {
+    match model_config.and_then(|m| m.vision.as_ref()) {
+        Some(vc) => crate::genai_llm::GenaiVision::new(vc).map(|v| v as Arc<dyn VisionClient>),
+        None => QwenVlClient::from_env().map(|v| v as Arc<dyn VisionClient>),
+    }
+}
+
 /// 视觉客户端不可用时的占位：每次调用都报构造期的错误（对齐 TS 行为——
 /// 默认 judgeSplitTable 缺 key 在【调用时】才抛，被 try_vision_verdict 捕获 → 搁置 + log）。
 struct UnavailableVision(String);
@@ -264,20 +274,12 @@ async fn refine_inner(
     };
     let vision: Option<Arc<dyn VisionClient>> = match &opts.vision {
         Some(v) => Some(v.clone()),
-        None if has_vision => Some(
-            match opts.model_config.as_ref().and_then(|m| m.vision.as_ref()) {
-                // 构造期错误（未知 provider 等）延后到调用时报——被 try_vision_verdict 吞成搁置，
-                // 与 QwenVlClient::from_env 缺 key 的行为一致，不因配置错误直接 fail-open 整篇。
-                Some(vc) => match crate::genai_llm::GenaiVision::new(vc) {
-                    Ok(v) => v as Arc<dyn VisionClient>,
-                    Err(e) => Arc::new(UnavailableVision(e.to_string())),
-                },
-                None => match QwenVlClient::from_env() {
-                    Ok(v) => v as Arc<dyn VisionClient>,
-                    Err(e) => Arc::new(UnavailableVision(e.to_string())),
-                },
-            },
-        ),
+        None if has_vision => Some(match build_default_vision(opts.model_config.as_ref()) {
+            // 构造期错误（未知 provider 等）延后到调用时报——被 try_vision_verdict 吞成搁置，
+            // 与 QwenVlClient::from_env 缺 key 的行为一致，不因配置错误直接 fail-open 整篇。
+            Ok(v) => v,
+            Err(e) => Arc::new(UnavailableVision(e.to_string())),
+        }),
         None => None,
     };
 
@@ -347,8 +349,14 @@ async fn refine_inner(
     .await;
 
     let mut token_usage = loop_result.token_usage;
-    token_usage.prompt += garbled.usage.prompt + confusion.usage.prompt;
-    token_usage.completion += garbled.usage.completion + confusion.usage.completion;
+    token_usage.prompt = token_usage
+        .prompt
+        .saturating_add(garbled.usage.prompt)
+        .saturating_add(confusion.usage.prompt);
+    token_usage.completion = token_usage
+        .completion
+        .saturating_add(garbled.usage.completion)
+        .saturating_add(confusion.usage.completion);
 
     // 两层修复逐条登记 provenance（层只产出 fixes，溯源条目格式由编排层统一）
     let mut provenance: Vec<ProvenanceEntry> = garbled

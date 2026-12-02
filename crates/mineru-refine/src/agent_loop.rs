@@ -823,6 +823,25 @@ struct SharedTokens {
     completion: AtomicU64,
 }
 
+fn saturating_fetch_add(atom: &AtomicU64, delta: u64) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(delta);
+        match atom.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+impl SharedTokens {
+    /// 饱和累加：避免超大自定义回调计数在 `u64` 溢出时静默回绕为 0。
+    fn add(&self, usage: crate::llm::Usage) {
+        saturating_fetch_add(&self.prompt, usage.prompt_tokens);
+        saturating_fetch_add(&self.completion, usage.completion_tokens);
+    }
+}
+
 struct SuspectCtx {
     next_id: IdGen,
     valid_pages: HashSet<i64>,
@@ -1104,12 +1123,7 @@ async fn try_vision_verdict(
             return None;
         }
     };
-    ctx.tokens
-        .prompt
-        .fetch_add(v.usage.prompt_tokens, Ordering::Relaxed);
-    ctx.tokens
-        .completion
-        .fetch_add(v.usage.completion_tokens, Ordering::Relaxed);
+    ctx.tokens.add(v.usage);
 
     if !v.merge {
         (ctx.log)(&format!(
@@ -1274,12 +1288,7 @@ async fn handle_suspect(
         }
         // LLM 异常直接上抛，由 refine() 的 fail-open 兜（原样返回输入）
         let r = ctx.chat.chat(&messages, tools()).await?;
-        ctx.tokens
-            .prompt
-            .fetch_add(r.usage.prompt_tokens, Ordering::Relaxed);
-        ctx.tokens
-            .completion
-            .fetch_add(r.usage.completion_tokens, Ordering::Relaxed);
+        ctx.tokens.add(r.usage);
 
         let Some(calls) = r.message.tool_calls.filter(|c| !c.is_empty()) else {
             return Ok(SuspectOutcome::Dismissed {
@@ -1538,12 +1547,7 @@ async fn handle_group(
             });
         }
         let r = ctx.chat.chat(&messages, tools()).await?;
-        ctx.tokens
-            .prompt
-            .fetch_add(r.usage.prompt_tokens, Ordering::Relaxed);
-        ctx.tokens
-            .completion
-            .fetch_add(r.usage.completion_tokens, Ordering::Relaxed);
+        ctx.tokens.add(r.usage);
 
         let Some(calls) = r.message.tool_calls.filter(|c| !c.is_empty()) else {
             break; // 不再发工具调用 → 剩余成员搁置

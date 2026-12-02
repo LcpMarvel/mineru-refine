@@ -1004,8 +1004,11 @@ pub async fn fix_confusions(
         let before = units[cand.unit].chars[cand.offset];
         match result {
             Ok((approved, reason, usage)) => {
-                outcome.usage.prompt += usage.prompt_tokens;
-                outcome.usage.completion += usage.completion_tokens;
+                outcome.usage.prompt = outcome.usage.prompt.saturating_add(usage.prompt_tokens);
+                outcome.usage.completion = outcome
+                    .usage
+                    .completion
+                    .saturating_add(usage.completion_tokens);
                 if approved {
                     accepted.push((p, "second_opinion"));
                 } else {
@@ -1143,8 +1146,14 @@ async fn judge_range(
     for (batch, result) in batches.iter().zip(judge_results) {
         match result {
             Ok(reply) => {
-                outcome.usage.prompt += reply.usage.prompt_tokens;
-                outcome.usage.completion += reply.usage.completion_tokens;
+                outcome.usage.prompt = outcome
+                    .usage
+                    .prompt
+                    .saturating_add(reply.usage.prompt_tokens);
+                outcome.usage.completion = outcome
+                    .usage
+                    .completion
+                    .saturating_add(reply.usage.completion_tokens);
                 observations.extend(reply.observations);
                 if reply.invalid > 0 {
                     outcome.rejected += reply.invalid;

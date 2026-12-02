@@ -588,6 +588,7 @@ if (!nativeBinding) {
 module.exports = nativeBinding
 module.exports.clearRefineCache = nativeBinding.clearRefineCache
 module.exports.CONFUSION_PROMPT_VERSION = nativeBinding.CONFUSION_PROMPT_VERSION
+module.exports.DEGRADE_VERSION = nativeBinding.DEGRADE_VERSION
 module.exports.detectSuspects = nativeBinding.detectSuspects
 module.exports.GARBLED_PROMPT_VERSION = nativeBinding.GARBLED_PROMPT_VERSION
 module.exports.MODEL_ID = nativeBinding.MODEL_ID
