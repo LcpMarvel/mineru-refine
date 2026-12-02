@@ -85,11 +85,31 @@ impl ScanHint {
     }
 }
 
+fn is_tag_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | ':')
+}
+
+/// 表格结构标签：允许空值（无 `=`）Unicode 布尔/数据属性（如 `<td data-列>`）；
+/// 非表格标签仍支持任意显式赋值（带 `=`）Unicode 属性（如 `<time data-日期="2026-12-02">`），
+/// 但其无 `=` 裸属性仅接受严格 ASCII 标识符（避免把 OCR 比较式 `x<y + 1>0`、`x<y 且 y>0` 误吞成标签）。
+fn is_table_structure_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption" | "colgroup" | "col"
+    )
+}
+
 /// HTML5 规范的合法属性名字符（排除空白、控制符、引号与标签边界符号）。
-/// 允许任意 HTML 标签携带显式赋值的 Unicode 属性（如 `<td data-列="1">`、`<time data-日期="2026-12-02">`），
-/// 仅拒绝含非 ASCII 字符的「无 `=` 裸属性」（避免把 OCR 正文 `x<y 且 y>0` 误判成标签 `<y 且 y>`）。
 fn is_html_attr_name_char(c: char) -> bool {
     !c.is_whitespace() && !c.is_control() && !matches!(c, '/' | '>' | '<' | '=' | '"' | '\'')
+}
+
+fn is_strict_ascii_attr_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, '_' | ':')
+}
+
+fn is_strict_ascii_attr_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,11 +181,14 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
     // 自该偏移起到 EOF 若未进入引号即到达串尾，说明该偏移之后已无任何 `>`。
     let mut unquoted_scan_from = name_start;
     let mut state = TagState::TagName;
-    let mut attr_has_non_ascii = false;
+    let mut tag_name_lower = String::new();
+    let mut is_table_tag = false;
+    let mut attr_is_strict_ascii = true;
     for (j, &c) in chars.iter().enumerate().skip(name_start) {
         match state {
             TagState::TagName => {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | ':') {
+                if is_tag_name_char(c) {
+                    tag_name_lower.push(c.to_ascii_lowercase());
                     continue;
                 }
                 if c == '>' {
@@ -176,6 +199,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     continue;
                 }
                 if c.is_whitespace() {
+                    is_table_tag = is_table_structure_tag(&tag_name_lower);
                     state = if is_closing {
                         TagState::ClosingSpace
                     } else {
@@ -207,7 +231,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     continue;
                 }
                 if is_html_attr_name_char(c) {
-                    attr_has_non_ascii = !c.is_ascii();
+                    attr_is_strict_ascii = is_strict_ascii_attr_start(c);
                     state = TagState::AttrName;
                     continue;
                 }
@@ -215,21 +239,21 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
             }
             TagState::AttrName => {
                 if is_html_attr_name_char(c) {
-                    if !c.is_ascii() {
-                        attr_has_non_ascii = true;
+                    if !is_strict_ascii_attr_char(c) {
+                        attr_is_strict_ascii = false;
                     }
                     continue;
                 }
                 if c == '=' {
-                    attr_has_non_ascii = false;
+                    attr_is_strict_ascii = true;
                     state = TagState::BeforeAttrValue;
                     continue;
                 }
                 if c == '>' {
-                    return (!attr_has_non_ascii).then_some(j);
+                    return (is_table_tag || attr_is_strict_ascii).then_some(j);
                 }
                 if c == '/' {
-                    if attr_has_non_ascii {
+                    if !(is_table_tag || attr_is_strict_ascii) {
                         return None;
                     }
                     state = TagState::ClosingSpace;
@@ -243,15 +267,15 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
             }
             TagState::AfterAttrName => {
                 if c == '=' {
-                    attr_has_non_ascii = false;
+                    attr_is_strict_ascii = true;
                     state = TagState::BeforeAttrValue;
                     continue;
                 }
                 if c.is_whitespace() {
                     continue;
                 }
-                // 含非 ASCII 字符的属性名若未接 `=`（如 `x<y 且 y>0` 里的 `且`），判为正文比较式而非裸属性
-                if attr_has_non_ascii {
+                // 非表格标签上的无 `=` 裸属性必须符合严格 ASCII 标识符（拦住 `x<y + 1>0`、`x<y 且 y>0`）
+                if !(is_table_tag || attr_is_strict_ascii) {
                     return None;
                 }
                 if c == '>' {
@@ -262,7 +286,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     continue;
                 }
                 if is_html_attr_name_char(c) {
-                    attr_has_non_ascii = !c.is_ascii();
+                    attr_is_strict_ascii = is_strict_ascii_attr_start(c);
                     state = TagState::AttrName;
                     continue;
                 }
@@ -337,7 +361,7 @@ fn parse_tag_meta(chars: &[char], open: usize, close: usize) -> (String, bool) {
         false
     };
     for &c in iter {
-        if c.is_ascii_alphanumeric() {
+        if is_tag_name_char(c) {
             name.push(c.to_ascii_lowercase());
         } else {
             break;
@@ -537,10 +561,21 @@ mod tests {
             .collect();
         assert_eq!(texts2, vec!["12月2日", "乙"]);
 
-        // 回归 3：OCR 正文里的 `x<y 且 y>0` 不得把 `<y 且 y>` 误吞成带非 ASCII 裸属性的未知标签
-        let cmp_html = "<table><tr><td>x<y 且 y>0</td><td>正常</td></tr></table>";
+        // 回归 3：OCR 正文里的 `x<y 且 y>0`、`x<y + 1>0` 不得被误吞成标签；
+        // 表格标签的空值 Unicode 属性 `<td data-列>` 与自定义带连字符元素 `<td-note data-列="1">` 必须正确识别
+        let cmp_html = r#"<table><tr><td data-列>x<y 且 y>0</td><td>x<y + 1>0</td><td><td-note data-列="1">甲</td-note></td></tr></table>"#;
         let chars3: Vec<char> = cmp_html.chars().collect();
         let tokens3 = scan_html_tokens(&chars3);
+        let td_opens3 = tokens3
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
+            .count();
+        assert_eq!(td_opens3, 3, "应恰有 3 个 td，<td-note> 不得截断为 td");
+        assert!(
+            tokens3
+                .iter()
+                .any(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td-note"))
+        );
         let texts3: Vec<String> = tokens3
             .iter()
             .filter_map(|t| match t {
@@ -548,6 +583,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(texts3, vec!["x<y 且 y>0", "正常"]);
+        assert_eq!(texts3, vec!["x<y 且 y>0", "x<y + 1>0", "甲"]);
     }
 }
