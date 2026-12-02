@@ -238,16 +238,24 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
         && attr.iter().any(|c| c.is_alphanumeric())
 }
 
+fn is_dot_placeholder(slice: &[char]) -> bool {
+    slice.len() >= 2 && slice.iter().all(|&c| matches!(c, '.' | '·' | '・' | '･'))
+}
+
 /// 闭合标签上的残留属性校验：按 HTML5 容错放行任意可恢复属性名（如 `</td 隐藏 title="<td>">`、`</td -label title="<td>">`、`</td data-range-1..5 title="<td>">`、`</td ±>`），
-/// 仅拦截明显占位符形态（含 `…`/`⋯`/`︙`/`⋮`/`...` 省略号，或未通过后缀校验的 `data-*` 如 `</td data-…>`/`</td data-···>`）。
+/// 仅拦截明显占位符形态（含 `…`/`⋯`/`︙`/`⋮`/`...` 省略号、纯点号/中点占位符如 `..`/`···`/`data-..`/`data-···`，或未通过后缀校验的 `data-*`）。
 fn is_valid_closing_attr(attr: &[char]) -> bool {
     if attr.is_empty()
         || attr.iter().any(|&c| matches!(c, '…' | '⋯' | '︙' | '⋮'))
         || attr.windows(3).any(|w| w == ['.', '.', '.'])
+        || is_dot_placeholder(attr)
     {
         return false;
     }
     if has_data_prefix(attr) {
+        if is_dot_placeholder(&attr[5..]) {
+            return false;
+        }
         return is_valid_bare_attr(attr);
     }
     true
@@ -1140,7 +1148,7 @@ mod tests {
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td>A</td 隐藏 title=\"<td>\"><td>B</td -label title=\"<td>\">\
             <td>R</td data-range-1..5 title=\"<td>\"><td>S</td ±>\
-            <td>Use </td data-…>, </td data-…=> and </td ...> literally</td>\
+            <td>Use </td data-…>, </td data-…=>, </td data-..>, </td ...> and </td ···> literally</td>\
             <td>P</ocr-note title=\"<span data-code='CE0'>\">Q</td>\
             <td style=font-family:'Arial'>字面引号值</td>\
             <td>C<td -label=O'Reilly's>省略闭合格</td>\
@@ -1191,7 +1199,7 @@ mod tests {
                 "B",
                 "R",
                 "S",
-                "Use </td data-…>, </td data-…=> and </td ...> literally",
+                "Use </td data-…>, </td data-…=>, </td data-..>, </td ...> and </td ···> literally",
                 "P",
                 "Q",
                 "字面引号值",
