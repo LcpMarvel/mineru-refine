@@ -210,10 +210,10 @@ fn is_valid_bare_attr(attr: &[char]) -> bool {
         && suffix.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td 列名=>`）及无引号属性值字面引号放行的属性名合法性校验：
+/// 表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td 列名=>`）时的属性名合法性校验：
 /// - 优先沿用 `is_valid_bare_attr`（覆盖所有严格 ASCII 属性名含 `_` 以及合法 `data-*`）；
 /// - `data-*` 若未通过后缀校验（如 `<td data-···=>`、`<td data-…=>`）直接拒绝，防占位符造出幽灵单元格；
-/// - 其余属性名须以 ASCII 合法首字符或 Unicode 字母/数字开头（拦住 `--field-separator` 等命令行选项），且主体仅含合法标识符字符。
+/// - 其余属性名须以 ASCII 合法首字符或 Unicode 字母/数字开头，且主体仅含合法标识符字符。
 fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
     if is_valid_bare_attr(attr) {
         return true;
@@ -234,6 +234,19 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
         && attr.iter().any(|c| c.is_alphanumeric())
 }
 
+/// 判断标签名是否按 HTML5 规则终结当前打开中的 `<td>` / `<th>` 单元格（供 `garbled`、`confusion` 与自定义标签作用域统一复用）：
+/// - 表格单元格/行/行组/表格边界（含 `<tfoot>`/`</tfoot>`、`<tbody>`/`</tbody>`、`<thead>`/`</thead>` 等）始终终结；
+/// - `</td>` 与 `</th>` 仅终结匹配的 `open_cell_tag`（避免 `<td>A</th/>B</td>` 误截断丢字）。
+pub(crate) fn closes_table_cell(tag_name: &str, open_cell_tag: Option<&str>) -> bool {
+    match tag_name {
+        "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "caption" | "colgroup" | "/tr"
+        | "/table" | "/tbody" | "/thead" | "/tfoot" | "/caption" | "/colgroup" => true,
+        "/td" => open_cell_tag == Some("td"),
+        "/th" => open_cell_tag == Some("th"),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TagState {
     TagName,
@@ -244,10 +257,17 @@ enum TagState {
     AttrName(usize),
     /// `(attr_start, attr_end)`
     AfterAttrName(usize, usize),
-    /// `attr_ok`：记录 `=` 前的属性名是否通过合理性校验（保留 `<td rowspan=>`/`<td 列名=>`/`style=font-family:'Arial'`，拦住 `<td data-…=>` 与 `--field-separator=$'\t'`）
-    BeforeAttrValue(bool),
-    /// `attr_ok`：继承自 `BeforeAttrValue`，控制是否放行无引号属性值里的字面引号
-    UnquotedValue(bool),
+    /// `empty_ok`：是否允许表格缺值容错（`<td rowspan=>`/`<td 列名=>`，拦住 `<td data-…=>`）；
+    /// `is_shell_opt`：属性名是否形如 shell 选项（`-` 开头，如 `--field-separator`，防 `sort <input --field-separator=$'\t' >output` 误吞）
+    BeforeAttrValue {
+        empty_ok: bool,
+        is_shell_opt: bool,
+    },
+    /// `is_shell_opt`：继承自 `BeforeAttrValue`，仅对 `-` 开头的命令行选项拒绝无引号值里的字面引号，
+    /// 不误伤框架属性（如 `<span @click=select('x')>`）与常规属性（如 `style=font-family:'Arial'`）。
+    UnquotedValue {
+        is_shell_opt: bool,
+    },
     /// `(quote_char, quote_open_idx)`
     QuotedValue(char, usize),
 }
@@ -388,9 +408,11 @@ fn find_html_tag_end_with_hint(
                     continue;
                 }
                 if c == '=' {
-                    state = TagState::BeforeAttrValue(is_valid_empty_assigned_attr(
-                        &chars[attr_start..j],
-                    ));
+                    let attr = &chars[attr_start..j];
+                    state = TagState::BeforeAttrValue {
+                        empty_ok: is_valid_empty_assigned_attr(attr),
+                        is_shell_opt: attr.first() == Some(&'-'),
+                    };
                     continue;
                 }
                 if c == '>' {
@@ -415,9 +437,11 @@ fn find_html_tag_end_with_hint(
             }
             TagState::AfterAttrName(attr_start, attr_end) => {
                 if c == '=' {
-                    state = TagState::BeforeAttrValue(is_valid_empty_assigned_attr(
-                        &chars[attr_start..attr_end],
-                    ));
+                    let attr = &chars[attr_start..attr_end];
+                    state = TagState::BeforeAttrValue {
+                        empty_ok: is_valid_empty_assigned_attr(attr),
+                        is_shell_opt: attr.first() == Some(&'-'),
+                    };
                     continue;
                 }
                 if is_html_whitespace(c) {
@@ -439,7 +463,10 @@ fn find_html_tag_end_with_hint(
                 }
                 return None;
             }
-            TagState::BeforeAttrValue(attr_ok) => {
+            TagState::BeforeAttrValue {
+                empty_ok,
+                is_shell_opt,
+            } => {
                 if is_html_whitespace(c) {
                     continue;
                 }
@@ -465,12 +492,12 @@ fn find_html_tag_end_with_hint(
                 if c == '>' {
                     // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td 列名=>`），避免丢掉单元格边界；
                     // 仅放行属性名本身合法的表格标签，拦住正文占位符 `<td data-…=>` 与非表格 `x<y a=>z`。
-                    return (is_table_tag && attr_ok).then_some((j, false, has_attr_value));
+                    return (is_table_tag && empty_ok).then_some((j, false, has_attr_value));
                 }
                 has_attr_value = true;
-                state = TagState::UnquotedValue(attr_ok);
+                state = TagState::UnquotedValue { is_shell_opt };
             }
-            TagState::UnquotedValue(attr_ok) => {
+            TagState::UnquotedValue { is_shell_opt } => {
                 if c == '>' {
                     return Some((j, false, has_attr_value));
                 }
@@ -478,9 +505,9 @@ fn find_html_tag_end_with_hint(
                     state = TagState::AttrSpace;
                     continue;
                 }
-                // 按 HTML5 无引号属性值规则，合理属性名后的字面引号（如 `style=font-family:'Arial'`）属于值内容；
-                // 选项式非法属性名（如 shell 命令 `sort <input --field-separator=$'\t' >output`）遇引号仍拒绝。
-                if c == '<' || (!attr_ok && matches!(c, '"' | '\'')) {
+                // 按 HTML5 无引号属性值规则，字面引号（如 `style=font-family:'Arial'`、`@click=select('x')`）属于值内容；
+                // 仅对 `-` 开头的命令行选项（如 `sort <input --field-separator=$'\t' >output`）遇引号拒绝。
+                if c == '<' || (is_shell_opt && matches!(c, '"' | '\'')) {
                     return None;
                 }
             }
@@ -554,6 +581,7 @@ fn find_unmatched_custom_tag_indices(
         return Vec::new();
     }
     let mut cell_epoch: usize = 0;
+    let mut open_cell_tag: Option<&'static str> = None;
     let mut scope: Option<usize> = None;
     let mut stacks: HashMap<(&str, Option<usize>), Vec<usize>> = HashMap::new();
     let mut matched = vec![false; tokens.len()];
@@ -565,21 +593,21 @@ fn find_unmatched_custom_tag_indices(
         else {
             continue;
         };
-        match name.as_str() {
-            "td" | "th" => {
-                if !self_closing {
-                    cell_epoch += 1;
-                    scope = Some(cell_epoch);
-                } else {
-                    scope = None;
-                }
-                continue;
-            }
-            "tr" | "/td" | "/th" | "/tr" | "/table" | "/tbody" | "/thead" => {
+        if matches!(name.as_str(), "td" | "th") {
+            if !self_closing {
+                cell_epoch += 1;
+                open_cell_tag = Some(if name == "th" { "th" } else { "td" });
+                scope = Some(cell_epoch);
+            } else {
+                open_cell_tag = None;
                 scope = None;
-                continue;
             }
-            _ => {}
+            continue;
+        }
+        if closes_table_cell(name.as_str(), open_cell_tag) {
+            open_cell_tag = None;
+            scope = None;
+            continue;
         }
         if !is_custom_element_tag_name(name) {
             continue;
@@ -978,11 +1006,15 @@ mod tests {
         // 5) 多属性分别带引号内的 `</td>` 与 `<td>`（如 `title="Close with </td>" data-example="<td>"`）
         //    按 HTML5 规范属于引号属性值，绝不得被拆成幽灵单元格；
         //    同时兼容畸形尾斜杠闭合 `</td/>` / `</td />`、含 ZWNJ 的 `data-می‌رود` 裸属性、
-        //    无引号属性值内字面引号 `style=font-family:'Arial'`，并保护 shell 重定向 `sort <input --field-separator=$'\t' >output`
+        //    无引号属性值内字面引号（含 `style=font-family:'Arial'` 与框架 `@click=select('x')`）、
+        //    保护 shell 重定向 `sort <input --field-separator=$'\t' >output`，
+        //    以及不匹配闭合 `</th/>` 不打断同格内 `<ocr-note>…</ocr-note>` 配对作用域
         let extra = "<table><tr>\
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td style=font-family:'Arial'>字面引号值</td>\
+            <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
+            <td><ocr-note title=\"source\">A</th/>B</ocr-note></td>\
             <td>sort <input --field-separator=$'\\t' >output</td>\
             </tr></table>";
         let ex_chars: Vec<char> = extra.chars().collect();
@@ -995,10 +1027,19 @@ mod tests {
             .iter()
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
-        assert_eq!(ex_td_opens, 4, "应恰有 4 个 td（独立引号属性不得拆出新格）");
         assert_eq!(
-            ex_td_closes, 4,
+            ex_td_opens, 6,
+            "应恰有 6 个 td（框架属性与独立引号属性均不得拆出新格）"
+        );
+        assert_eq!(
+            ex_td_closes, 6,
             "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
+        );
+        assert!(
+            ex_tokens
+                .iter()
+                .any(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/ocr-note")),
+            "单元格内不匹配 `</th/>` 不得打断 `<ocr-note>…</ocr-note>` 配对"
         );
         let ex_texts: Vec<String> = ex_tokens
             .iter()
@@ -1013,6 +1054,9 @@ mod tests {
                 "完整属性文本",
                 "波斯数据属性",
                 "字面引号值",
+                "框架事件",
+                "A",
+                "B",
                 "sort <input --field-separator=$'\\t' >output",
             ]
         );

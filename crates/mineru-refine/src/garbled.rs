@@ -24,7 +24,7 @@
 // 阈值按 test_data 三份真实文档标定：乱码表 0.46，最差正常表 0.61，取 0.55。
 
 use crate::agent_loop::Logger;
-use crate::html_table::{HtmlToken, is_hanzi, scan_html_tokens};
+use crate::html_table::{HtmlToken, closes_table_cell, is_hanzi, scan_html_tokens};
 use crate::llm::{LoadImage, VisionClient};
 use crate::types::{RefItem, RemovedSpan, TableCellRewrite, TokenUsage, is_page_furniture};
 use futures::StreamExt;
@@ -160,14 +160,9 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                 name,
                 self_closing,
             } => {
-                // td/th/tr/table 闭合始终终结当前单元格；`/td` 与 `/th` 按 HTML5 规则仅终结匹配的单元格类型
-                // （避免 `<td>A</th/>B</td>` 里不匹配的 `</th/>` 截断单元格丢掉 `B`）；<br> 等内层标签不终结
-                let closes = match name.as_str() {
-                    "td" | "th" | "tr" | "/tr" | "/table" | "/tbody" | "/thead" => true,
-                    "/td" => matches!(open, Some((_, _, _, _, "td"))),
-                    "/th" => matches!(open, Some((_, _, _, _, "th"))),
-                    _ => false,
-                };
+                // 按 HTML5 规则终结当前单元格（含 `</tfoot>` 等行组边界；`/td` 与 `/th` 仅终结匹配类型）
+                let open_tag = open.as_ref().map(|(_, _, _, _, tag)| *tag);
+                let closes = closes_table_cell(name.as_str(), open_tag);
                 if closes && let Some((r, cl, start, text, _)) = open.take() {
                     cells.push(Cell {
                         row: r,
@@ -887,10 +882,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_cells_ignores_mismatched_cell_closers() {
+    fn parse_cells_ignores_mismatched_cell_closers_and_stops_at_tfoot() {
         let cells =
             parse_cells("<table><tr><td>A</th/>B</td><td>C</td/><th>H</td/>X</th></tr></table>");
         let texts: Vec<&str> = cells.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, vec!["AB", "C", "HX"]);
+
+        // 回归：`<th>` 后接不匹配 `</td>` 与 `</tfoot><tbody><tr>` 时，单元格区间须在 `</tfoot>` 前收口，绝不吞掉行组标签
+        let html =
+            "<table><tfoot><tr><th>尾注</td></tfoot><tbody><tr><td>正文</td></tr></tbody></table>";
+        let chars: Vec<char> = html.chars().collect();
+        let cells2 = parse_cells(html);
+        assert_eq!(cells2.len(), 2);
+        let first_span: String = chars[cells2[0].start..cells2[0].end].iter().collect();
+        assert!(
+            !first_span.contains("</tfoot>") && !first_span.contains("<tbody>"),
+            "单元格替换区间不得越过 </tfoot>: {first_span}"
+        );
+        assert_eq!(cells2[0].text, "尾注");
+        assert_eq!(cells2[1].text, "正文");
     }
 }
