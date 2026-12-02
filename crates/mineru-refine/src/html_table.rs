@@ -273,9 +273,9 @@ fn has_ascii_prefix_ci(attr: &[char], prefix: &str) -> bool {
             .all(|(&c, b)| c.is_ascii() && (c as u8).eq_ignore_ascii_case(&b))
 }
 
-/// 可作为强 HTML 属性证据的无引号属性名（如 `colspan=2`、`rowspan=3`、`data-col1=2`、`aria-colspan=2`）：
-/// 放行合法 `data-*`、`aria-*`、`xml:*` 以及常见 HTML 表格/全局属性名（避开 `min`/`max`/`size` 等数学变量名），
-/// 同时拦住单字母/下标/算式赋值（如 `u=v`、`x1=y1`、`a-b=0`、`a-=1`）。
+/// 可作为强 HTML 属性证据的无引号/缺值属性名（如 `colspan=2`、`rowspan=`、`inputmode=numeric`、`data-col1=2`、`aria-colspan=2`）：
+/// 完整覆盖 WHATWG HTML 全局属性、表格属性、常见行内元素属性及合法 `data-*` / `aria-*` / `xml:*`（避开 `min`/`max`/`size` 等数学变量名），
+/// 同时拦住单字母/下标/算式赋值（如 `u=v`、`x1=y1`、`a-b=0`、`a-=1`、`u=>0`）。
 fn is_strong_unquoted_attr_name(attr: &[char]) -> bool {
     if has_data_prefix(attr) {
         return is_valid_bare_attr(attr);
@@ -287,57 +287,88 @@ fn is_strong_unquoted_attr_name(attr: &[char]) -> bool {
         return attr[4..].iter().all(|c| c.is_ascii_alphabetic());
     }
     const STRONG_UNQUOTED_ATTRS: &[&str] = &[
-        "colspan",
-        "rowspan",
-        "headers",
-        "scope",
+        // 表格与单元格属性（含历史 HTML4/OCR 常见表格属性）
         "abbr",
-        "axis",
         "align",
-        "valign",
-        "width",
-        "height",
+        "axis",
+        "background",
         "bgcolor",
         "border",
+        "bordercolor",
         "cellpadding",
         "cellspacing",
-        "frame",
-        "rules",
-        "summary",
-        "nowrap",
+        "char",
         "charoff",
-        "id",
-        "class",
-        "style",
-        "title",
-        "lang",
-        "dir",
-        "role",
-        "tabindex",
-        "hidden",
-        "draggable",
-        "spellcheck",
-        "translate",
-        "contenteditable",
+        "colspan",
+        "frame",
+        "headers",
+        "height",
+        "nowrap",
+        "rowspan",
+        "rules",
+        "scope",
+        "span",
+        "summary",
+        "valign",
+        "width",
+        // WHATWG HTML Living Standard 全部全局属性（含 Microdata）
         "accesskey",
+        "autocapitalize",
+        "autocorrect",
+        "autofocus",
+        "class",
+        "contenteditable",
+        "dir",
+        "draggable",
+        "enterkeyhint",
+        "exportparts",
+        "hidden",
+        "id",
+        "inert",
+        "inputmode",
+        "is",
         "itemid",
         "itemprop",
         "itemref",
         "itemscope",
         "itemtype",
+        "lang",
         "nonce",
+        "part",
         "popover",
-        "inert",
-        "href",
-        "src",
+        "role",
+        "slot",
+        "spellcheck",
+        "style",
+        "tabindex",
+        "title",
+        "translate",
+        "virtualkeyboardpolicy",
+        "writingsuggestions",
+        // 常见行内/链接/媒体/格式属性
         "alt",
-        "target",
-        "rel",
-        "color",
-        "face",
-        "datetime",
-        "cite",
         "charset",
+        "cite",
+        "color",
+        "crossorigin",
+        "datetime",
+        "decoding",
+        "download",
+        "face",
+        "fetchpriority",
+        "href",
+        "hreflang",
+        "ismap",
+        "loading",
+        "ping",
+        "referrerpolicy",
+        "rel",
+        "reversed",
+        "sizes",
+        "src",
+        "srcset",
+        "target",
+        "usemap",
         "xmlns",
     ];
     STRONG_UNQUOTED_ATTRS
@@ -771,11 +802,11 @@ fn find_html_tag_end_inner(
                     return None;
                 }
                 if c == '>' {
-                    // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td 列名=>`），避免丢掉单元格边界；
-                    // 若前面存在可疑裸属性则同样要求已有强属性证据（拦住 `t<tr 且 u=>0`）。
+                    // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td 列名=>`、`<td 隐藏 rowspan=>`），避免丢掉单元格边界；
+                    // 若前面存在可疑裸属性，则要求已有强属性证据或当前缺值属性本身属于强 HTML 属性（放行 `<td 隐藏 rowspan=>`，拦住 `t<tr 且 u=>0`）。
                     return (is_table_tag
                         && empty_ok
-                        && (!has_suspect_bare_attr || has_strong_attr))
+                        && (!has_suspect_bare_attr || has_strong_attr || strong_unquoted))
                         .then_some((j, false, has_attr_value));
                 }
                 has_attr_value = true;
@@ -1306,6 +1337,8 @@ mod tests {
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td 隐藏 title=\"Use <td> here\">裸属性加引号属性</td>\
             <td 隐藏 colspan=2>裸属性加无引号合并列</td>\
+            <td 隐藏 inputmode=numeric>42</td>\
+            <td 隐藏 rowspan=>裸属性加缺值合并行</td>\
             <td 隐藏 data-col1=2>裸属性加数据列</td>\
             <td>t<tr 且 u=v 且 z>0 与 t<tr 且 a-b=0 且 a-=1 与 t<tr 且 u=>0</td>\
             <td>A</td 隐藏 title=\"<td>\"><td>B</td -label title=\"<td>\">\
@@ -1330,11 +1363,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 20,
-            "应恰有 20 个 td（含 `<td 隐藏 title=\"Use <td> here\">`、`<td 隐藏 colspan=2>`、`<td 隐藏 data-col1=2>` 与残留属性闭合均不得丢格或拆出新格）"
+            ex_td_opens, 22,
+            "应恰有 22 个 td（含 `<td 隐藏 title=\"Use <td> here\">`、`<td 隐藏 colspan=2>`、`<td 隐藏 inputmode=numeric>`、`<td 隐藏 rowspan=>`、`<td 隐藏 data-col1=2>` 与残留属性闭合均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 19,
+            ex_td_closes, 21,
             "闭合标签占位符 `</td data-…>` / `</td data-…=>` / `</td ...>` 不得误判为 /td（其中 1 格省略闭合）"
         );
         let ex_tr_opens = ex_tokens
@@ -1367,6 +1400,8 @@ mod tests {
                 "波斯数据属性",
                 "裸属性加引号属性",
                 "裸属性加无引号合并列",
+                "42",
+                "裸属性加缺值合并行",
                 "裸属性加数据列",
                 "t<tr 且 u=v 且 z>0 与 t<tr 且 a-b=0 且 a-=1 与 t<tr 且 u=>0",
                 "A",
