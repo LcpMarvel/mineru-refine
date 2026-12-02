@@ -69,13 +69,26 @@ pub(crate) enum HtmlToken {
     Text { start: usize, end: usize },
 }
 
-/// 扫描提示：记录已知无法闭合的边界，保证畸形 HTML（如海量未闭合 `<!--` 或 `<a`）仍保持 O(N) 线性时间。
+/// 扫描提示：按精确字符偏移记录已知无法闭合的边界，保证畸形 HTML 保持 O(N) 线性时间，
+/// 且绝不误伤偏移之前仍可能存在的合法标签（如 `<td>x<a title="</td><td>y</td>"` 里的后续 `</td>`/`<td>`）。
 #[derive(Default)]
 struct ScanHint {
-    no_comment_close: bool,
-    no_tag_close: bool,
-    no_double_quote: bool,
-    no_single_quote: bool,
+    no_comment_close_from: Option<usize>,
+    no_gt_from: Option<usize>,
+    no_double_quote_from: Option<usize>,
+    no_single_quote_from: Option<usize>,
+}
+
+impl ScanHint {
+    fn mark_min(slot: &mut Option<usize>, pos: usize) {
+        *slot = Some(slot.map_or(pos, |old| old.min(pos)));
+    }
+}
+
+/// HTML5 规范的合法属性名字符（支持 `<td data-列="1">` 等非 ASCII 属性名，
+/// 排除空白、控制符、引号与标签边界符号）。
+fn is_html_attr_name_char(c: char) -> bool {
+    !c.is_whitespace() && !c.is_control() && !matches!(c, '/' | '>' | '<' | '=' | '"' | '\'')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,32 +100,37 @@ enum TagState {
     AfterAttrName,
     BeforeAttrValue,
     UnquotedValue,
-    QuotedValue(char),
+    /// `(quote_char, quote_open_idx)`
+    QuotedValue(char, usize),
 }
 
 /// 判断 `chars[open] == '<'` 是否真正开启一个合法 HTML 标签并返回闭合 `>` 的字符下标。
-/// - 注释 `<!-- ... -->` 扫描至配对 `-->`（失败后通过 `hint` 记忆，避免 O(N²) 重复扫描）；
+/// - 注释 `<!-- ... -->` 扫描至配对 `-->`（失败后记录起始偏移，避免 O(N²) 重复扫描）；
 /// - 常规标签按 HTML 属性状态机解析：只在 `attr=` 后的属性值位置进入引号模式
-///   （兼容 `<td title="p < 0.05">`、`<td title="a > b">`），绝不在 OCR 正文比较式
-///   `<td>x<y'</td><td>y'>0</td>` 里的孤立引号处误入引号模式吞掉 `</td><td>` 边界。
+///   （兼容 `<td title="p < 0.05">`、`<td title="a > b">`、`<td data-列="1">`），
+///   绝不在 OCR 正文比较式 `<td>x<y'</td><td>y'>0</td>` 里的孤立引号处误入引号模式吞掉 `</td><td>` 边界。
 fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint) -> Option<usize> {
     if chars.get(open) != Some(&'<') {
         return None;
     }
     let next = *chars.get(open + 1)?;
     if next == '!' && chars[open..].starts_with(&['<', '!', '-', '-']) {
-        if hint.no_comment_close {
+        let search_from = open + 4;
+        if hint
+            .no_comment_close_from
+            .is_some_and(|from| search_from >= from)
+        {
             return None;
         }
-        for j in (open + 4)..chars.len().saturating_sub(2) {
+        for j in search_from..chars.len().saturating_sub(2) {
             if chars[j] == '-' && chars[j + 1] == '-' && chars[j + 2] == '>' {
                 return Some(j + 2);
             }
         }
-        hint.no_comment_close = true;
+        ScanHint::mark_min(&mut hint.no_comment_close_from, search_from);
         return None;
     }
-    if hint.no_tag_close {
+    if hint.no_gt_from.is_some_and(|from| open + 2 >= from) {
         return None;
     }
     let is_closing = next == '/';
@@ -133,12 +151,14 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                 return None;
             }
         }
-        hint.no_tag_close = true;
+        ScanHint::mark_min(&mut hint.no_gt_from, open + 2);
         return None;
     } else {
         return None;
     };
 
+    // 自该偏移起到 EOF 若未进入引号即到达串尾，说明该偏移之后已无任何 `>`。
+    let mut unquoted_scan_from = name_start;
     let mut state = TagState::TagName;
     for (j, &c) in chars.iter().enumerate().skip(name_start) {
         match state {
@@ -184,14 +204,14 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     state = TagState::ClosingSpace;
                     continue;
                 }
-                if c.is_ascii_alphabetic() || matches!(c, '_' | ':') {
+                if is_html_attr_name_char(c) {
                     state = TagState::AttrName;
                     continue;
                 }
                 return None;
             }
             TagState::AttrName => {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.') {
+                if is_html_attr_name_char(c) {
                     continue;
                 }
                 if c == '=' {
@@ -226,7 +246,7 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                 if c.is_whitespace() {
                     continue;
                 }
-                if c.is_ascii_alphabetic() || matches!(c, '_' | ':') {
+                if is_html_attr_name_char(c) {
                     state = TagState::AttrName;
                     continue;
                 }
@@ -237,17 +257,17 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     continue;
                 }
                 if c == '"' {
-                    if hint.no_double_quote {
+                    if hint.no_double_quote_from.is_some_and(|from| j + 1 >= from) {
                         return None;
                     }
-                    state = TagState::QuotedValue('"');
+                    state = TagState::QuotedValue('"', j);
                     continue;
                 }
                 if c == '\'' {
-                    if hint.no_single_quote {
+                    if hint.no_single_quote_from.is_some_and(|from| j + 1 >= from) {
                         return None;
                     }
-                    state = TagState::QuotedValue('\'');
+                    state = TagState::QuotedValue('\'', j);
                     continue;
                 }
                 if c == '<' || c == '>' {
@@ -267,17 +287,24 @@ fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint)
                     return None;
                 }
             }
-            TagState::QuotedValue(q) => {
+            TagState::QuotedValue(q, _) => {
                 if c == q {
                     state = TagState::AttrSpace;
+                    unquoted_scan_from = j + 1;
                 }
             }
         }
     }
     match state {
-        TagState::QuotedValue('"') => hint.no_double_quote = true,
-        TagState::QuotedValue('\'') => hint.no_single_quote = true,
-        _ => hint.no_tag_close = true,
+        TagState::QuotedValue('"', q_open) => {
+            ScanHint::mark_min(&mut hint.no_double_quote_from, q_open + 1);
+        }
+        TagState::QuotedValue('\'', q_open) => {
+            ScanHint::mark_min(&mut hint.no_single_quote_from, q_open + 1);
+        }
+        _ => {
+            ScanHint::mark_min(&mut hint.no_gt_from, unquoted_scan_from);
+        }
     }
     None
 }
@@ -451,5 +478,47 @@ mod tests {
                 .iter()
                 .any(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
         );
+    }
+
+    #[test]
+    fn scan_html_tokens_scopes_hints_and_accepts_non_ascii_attr_names() {
+        // 回归 1：畸形未闭合 `<a title="...` 吞过 `>` 后在末尾闭合引号到达 EOF，绝不能屏蔽中间原本合法的 `</td><td>y</td>`
+        let html = r#"<table><tr><td>x<a title="</td><td>y</td>""#;
+        let chars: Vec<char> = html.chars().collect();
+        let tokens = scan_html_tokens(&chars);
+        let td_opens = tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
+            .count();
+        let td_closes = tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
+            .count();
+        assert_eq!(
+            td_opens, 2,
+            "后续合法 <td> 不得被前置畸形标签的 hint 误屏蔽"
+        );
+        assert_eq!(
+            td_closes, 2,
+            "后续合法 </td> 不得被前置畸形标签的 hint 误屏蔽"
+        );
+
+        // 回归 2：合法非 ASCII 属性名（如 `<td data-列="1">`）必须被正常识别为单元格开标签
+        let non_ascii = r#"<table><tr><td data-列="1">甲</td><td>乙</td></tr></table>"#;
+        let chars2: Vec<char> = non_ascii.chars().collect();
+        let tokens2 = scan_html_tokens(&chars2);
+        let td_opens2 = tokens2
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
+            .count();
+        assert_eq!(td_opens2, 2);
+        let texts2: Vec<String> = tokens2
+            .iter()
+            .filter_map(|t| match t {
+                HtmlToken::Text { start, end } => Some(chars2[*start..*end].iter().collect()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts2, vec!["甲", "乙"]);
     }
 }
