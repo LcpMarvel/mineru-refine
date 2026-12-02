@@ -238,22 +238,19 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
         && attr.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 闭合标签上的残留属性校验：按 HTML5 容错放行任意可恢复属性名（如 `</td 隐藏 title="<td>">`、`</td -label title="<td>">`、`</td _>`），
-/// 仅拦截明显占位符形态（含 `…`/`⋯`/`︙`/`⋮`/`..` 省略号、纯标点无字母数字、或未通过后缀校验的 `data-*` 如 `</td data-…>`/`</td data-···>`）。
+/// 闭合标签上的残留属性校验：按 HTML5 容错放行任意可恢复属性名（如 `</td 隐藏 title="<td>">`、`</td -label title="<td>">`、`</td data-range-1..5 title="<td>">`、`</td ±>`），
+/// 仅拦截明显占位符形态（含 `…`/`⋯`/`︙`/`⋮`/`...` 省略号，或未通过后缀校验的 `data-*` 如 `</td data-…>`/`</td data-···>`）。
 fn is_valid_closing_attr(attr: &[char]) -> bool {
     if attr.is_empty()
         || attr.iter().any(|&c| matches!(c, '…' | '⋯' | '︙' | '⋮'))
-        || attr.windows(2).any(|w| w == ['.', '.'])
+        || attr.windows(3).any(|w| w == ['.', '.', '.'])
     {
         return false;
     }
-    if is_valid_bare_attr(attr) {
-        return true;
-    }
     if has_data_prefix(attr) {
-        return false;
+        return is_valid_bare_attr(attr);
     }
-    attr.iter().any(|c| c.is_alphanumeric())
+    true
 }
 
 /// HTML5 表格单元格与行组作用域追踪器（供 `garbled`、`confusion` 与自定义标签配对统一复用）。
@@ -1142,6 +1139,7 @@ mod tests {
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td>A</td 隐藏 title=\"<td>\"><td>B</td -label title=\"<td>\">\
+            <td>R</td data-range-1..5 title=\"<td>\"><td>S</td ±>\
             <td>Use </td data-…>, </td data-…=> and </td ...> literally</td>\
             <td>P</ocr-note title=\"<span data-code='CE0'>\">Q</td>\
             <td style=font-family:'Arial'>字面引号值</td>\
@@ -1162,12 +1160,12 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 14,
-            "应恰有 14 个 td（残留属性闭合 `</td 隐藏 title=\"<td>\">` 与无引号字面引号均不得丢格或拆出新格）"
+            ex_td_opens, 16,
+            "应恰有 16 个 td（残留属性闭合含 `data-range-1..5`/`±` 与无引号字面引号均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 13,
-            "闭合标签占位符 `</td data-…>` / `</td data-…=>` 不得误判为 /td（其中 1 格省略闭合）"
+            ex_td_closes, 15,
+            "闭合标签占位符 `</td data-…>` / `</td data-…=>` / `</td ...>` 不得误判为 /td（其中 1 格省略闭合）"
         );
         assert!(
             ex_tokens
@@ -1191,6 +1189,8 @@ mod tests {
                 "波斯数据属性",
                 "A",
                 "B",
+                "R",
+                "S",
                 "Use </td data-…>, </td data-…=> and </td ...> literally",
                 "P",
                 "Q",
