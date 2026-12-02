@@ -104,7 +104,8 @@ fn is_strict_ascii_attr_char(c: char) -> bool {
 
 /// 无 `=` 裸属性合法性校验：
 /// - 严格 ASCII 标识符（如 `nowrap`、`disabled`、`aria-hidden`、`xml:lang`）；
-/// - 或 `data-*` 形态的自定义数据属性（如 `<td data-列>`、`<div data-日期>`），后缀仅允许字母/数字与 `-` / `_` / `:` / `.`。
+/// - 或 `data-*` 形态的自定义数据属性（如 `<td data-列>`、`<td data-नाम>`、`<span data-cafe\u{0301}>`），
+///   后缀放行严格 ASCII 属性字符及任意合法非 ASCII 属性名字符（覆盖天城文元音附标、组合变音符等 Unicode 标记），同时仍拦住 ASCII 运算符。
 ///
 /// 显式赋值（带 `=`）仍放行任意合法 Unicode 属性名（如 `<time data-日期="2026-12-02">`），
 /// 同时拦住 OCR 正文里形似标签的比较式（如 `t<tr 且 t>0`、`t<tr + 1>0`、`x<y 且 y>0`、`x<y + 1>0`）。
@@ -123,7 +124,7 @@ fn is_valid_bare_attr(attr: &[char]) -> bool {
         && attr[4] == '-'
         && attr[5..]
             .iter()
-            .all(|&c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+            .all(|&c| is_strict_ascii_attr_char(c) || (!c.is_ascii() && is_html_attr_name_char(c)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -565,8 +566,8 @@ mod tests {
         assert_eq!(texts2, vec!["12月2日", "乙"]);
 
         // 回归 3：OCR 正文里的 `x<y 且 y>0`、`x<y + 1>0`、`t<tr 且 t>0`、`t<tr + 1>0` 均不得被误吞成标签；
-        // 合法 `data-*` 空值 Unicode 属性 `<td data-列>` 与自定义带连字符元素 `<td-note data-列="1">` 必须正确识别
-        let cmp_html = r#"<table><tr><td data-列>x<y 且 y>0</td><td>x<y + 1>0</td><td>t<tr 且 t>0</td><td>t<tr + 1>0</td><td><td-note data-列="1">甲</td-note></td></tr></table>"#;
+        // 合法 `data-*` 空值 Unicode 属性（含天城文元音附标 `<td data-नाम>` 与 NFD 组合符）与自定义带连字符元素 `<td-note data-列="1">` 必须正确识别
+        let cmp_html = "<table><tr><td data-列>x<y 且 y>0</td><td>x<y + 1>0</td><td>t<tr 且 t>0</td><td>t<tr + 1>0</td><td data-नाम>First</td><td><span data-cafe\u{0301}>NFD</span></td><td><td-note data-列=\"1\">甲</td-note></td></tr></table>";
         let chars3: Vec<char> = cmp_html.chars().collect();
         let tokens3 = scan_html_tokens(&chars3);
         let tr_opens3 = tokens3
@@ -578,7 +579,7 @@ mod tests {
             .iter()
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
             .count();
-        assert_eq!(td_opens3, 5, "应恰有 5 个 td，<td-note> 不得截断为 td");
+        assert_eq!(td_opens3, 7, "应恰有 7 个 td，<td-note> 不得截断为 td");
         assert!(
             tokens3
                 .iter()
@@ -593,7 +594,15 @@ mod tests {
             .collect();
         assert_eq!(
             texts3,
-            vec!["x<y 且 y>0", "x<y + 1>0", "t<tr 且 t>0", "t<tr + 1>0", "甲"]
+            vec![
+                "x<y 且 y>0",
+                "x<y + 1>0",
+                "t<tr 且 t>0",
+                "t<tr + 1>0",
+                "First",
+                "NFD",
+                "甲",
+            ]
         );
     }
 }
