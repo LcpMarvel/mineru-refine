@@ -347,14 +347,14 @@ enum TagState {
     /// `(attr_start, attr_end)`
     AfterAttrName(usize, usize),
     /// `empty_ok`：是否允许表格缺值容错（`<td rowspan=>`/`<td 列名=>`，拦住 `<td data-…=>`）；
-    /// `is_shell_opt`：`-` 开头的命令行选项（如 `--field-separator`、`--include`），其无引号值遇任意引号均拒绝；
-    /// `is_compound_assign`：以 `+`/`:`/`?`/`!` 结尾的复合赋值名（如 `CFLAGS+`），仅在无引号值以 `$'`/`$"` 开头时拒绝，保留 `data-label:=O'Reilly`。
+    /// `is_shell_long_opt`：`--` 开头的长命令行选项（如 `--field-separator`、`--include`），其无引号值遇任意引号均拒绝（保留单短横 `-label=O'Reilly`）；
+    /// `is_compound_assign`：以 `+`/`:`/`?`/`!` 结尾的复合赋值名（如 `CFLAGS+`），仅在无引号值以 `$'`/`$"` 开头时拒绝（保留 `data-label:=O'Reilly`）。
     BeforeAttrValue {
         empty_ok: bool,
-        is_shell_opt: bool,
+        is_shell_long_opt: bool,
         is_compound_assign: bool,
     },
-    /// `reject_any_quote`：对 `-` 开头 shell 选项拒绝无引号值里的任意引号（含 `--include=prefix'*.txt'`、`--field-separator=$'\t'`）；
+    /// `reject_any_quote`：对 `--` 开头长命令行选项拒绝无引号值里的任意引号（含 `--include=prefix'*.txt'`、`--field-separator=$'\t'`）；
     /// `expect_dollar_quote`：对复合赋值名仅在开头 `$` 后紧跟 `'`/`"`（如 `CFLAGS+=$'-g'`）时拒绝，保留 `<td data-label:=O'Reilly>`。
     UnquotedValue {
         reject_any_quote: bool,
@@ -503,8 +503,8 @@ fn find_html_tag_end_with_hint(
                     let attr = &chars[attr_start..j];
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_opt: !is_table_tag && attr.first() == Some(&'-'),
-                        is_compound_assign: !is_table_tag && is_shell_compound_assign_attr(attr),
+                        is_shell_long_opt: attr.starts_with(&['-', '-']),
+                        is_compound_assign: is_shell_compound_assign_attr(attr),
                     };
                     continue;
                 }
@@ -533,8 +533,8 @@ fn find_html_tag_end_with_hint(
                     let attr = &chars[attr_start..attr_end];
                     state = TagState::BeforeAttrValue {
                         empty_ok: is_valid_empty_assigned_attr(attr),
-                        is_shell_opt: !is_table_tag && attr.first() == Some(&'-'),
-                        is_compound_assign: !is_table_tag && is_shell_compound_assign_attr(attr),
+                        is_shell_long_opt: attr.starts_with(&['-', '-']),
+                        is_compound_assign: is_shell_compound_assign_attr(attr),
                     };
                     continue;
                 }
@@ -559,7 +559,7 @@ fn find_html_tag_end_with_hint(
             }
             TagState::BeforeAttrValue {
                 empty_ok,
-                is_shell_opt,
+                is_shell_long_opt,
                 is_compound_assign,
             } => {
                 if is_html_whitespace(c) {
@@ -591,7 +591,7 @@ fn find_html_tag_end_with_hint(
                 }
                 has_attr_value = true;
                 state = TagState::UnquotedValue {
-                    reject_any_quote: is_shell_opt,
+                    reject_any_quote: is_shell_long_opt,
                     expect_dollar_quote: is_compound_assign && c == '$',
                 };
             }
@@ -1125,11 +1125,20 @@ mod tests {
             <td><span @click=select('x') title=\"Use <td> here\">框架事件</span></td>\
             <td><ocr-note title=\"source\">A</th/>B</ocr-note></td>\
             <td>sort <input --field-separator=$'\\t' >output</td>\
+            <td>sort <tr --field-separator=$'\\t' >output</td>\
             <td>grep <input --include=prefix'*.txt' pattern >output</td>\
             <td>make <input CFLAGS+=$'-g' >output</td>\
             </tr></table>";
         let ex_chars: Vec<char> = extra.chars().collect();
         let ex_tokens = scan_html_tokens(&ex_chars);
+        let ex_tr_opens = ex_tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "tr"))
+            .count();
+        assert_eq!(
+            ex_tr_opens, 1,
+            "形似表格标签的 shell 重定向 `sort <tr --field-separator=$'\\t' >output` 不得误判为新行 <tr>"
+        );
         let ex_td_opens = ex_tokens
             .iter()
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
@@ -1139,11 +1148,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 10,
-            "应恰有 10 个 td（表格短横/冒号无引号属性与框架属性均不得丢格或拆出新格）"
+            ex_td_opens, 11,
+            "应恰有 11 个 td（表格短横/冒号无引号属性与框架属性均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 10,
+            ex_td_closes, 11,
             "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
         );
         assert!(
@@ -1171,6 +1180,7 @@ mod tests {
                 "A",
                 "B",
                 "sort <input --field-separator=$'\\t' >output",
+                "sort <tr --field-separator=$'\\t' >output",
                 "grep <input --include=prefix'*.txt' pattern >output",
                 "make <input CFLAGS+=$'-g' >output",
             ]
