@@ -251,7 +251,7 @@ fn parse_table_nodes(s: &str) -> (Vec<TableNode>, Vec<Vec<String>>) {
     let tokens = scan_html_tokens(&chars);
     let mut nodes: Vec<TableNode> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut in_cell = false;
+    let mut open_cell_tag: Option<&'static str> = None;
 
     for tok in tokens {
         match tok {
@@ -260,20 +260,31 @@ fn parse_table_nodes(s: &str) -> (Vec<TableNode>, Vec<Vec<String>>) {
             } => match name.as_str() {
                 "tr" => {
                     rows.push(Vec::new());
-                    in_cell = false;
+                    open_cell_tag = None;
                 }
                 "td" | "th" => {
                     if rows.is_empty() {
                         rows.push(Vec::new()); // 缺 <tr> 的畸形表
                     }
                     rows.last_mut().unwrap().push(String::new());
-                    in_cell = !self_closing;
+                    let cell_tag = if name == "th" { "th" } else { "td" };
+                    open_cell_tag = (!self_closing).then_some(cell_tag);
                 }
-                "/td" | "/th" | "/tr" | "/table" | "/tbody" | "/thead" => in_cell = false,
+                "/td" => {
+                    if open_cell_tag == Some("td") {
+                        open_cell_tag = None;
+                    }
+                }
+                "/th" => {
+                    if open_cell_tag == Some("th") {
+                        open_cell_tag = None;
+                    }
+                }
+                "/tr" | "/table" | "/tbody" | "/thead" => open_cell_tag = None,
                 _ => {} // table/tbody/br/… 不影响行列结构（br 只是切断文本节点）
             },
             HtmlToken::Text { start, end } => {
-                if !in_cell || start >= end {
+                if open_cell_tag.is_none() || start >= end {
                     continue;
                 }
                 let row = rows.len() - 1;
@@ -1523,5 +1534,13 @@ mod tests {
             assert_eq!(&caps[1], "数据来酒");
             assert_eq!(&caps[2], "数据来源");
         }
+    }
+
+    #[test]
+    fn parse_table_nodes_ignores_mismatched_cell_closers() {
+        let (_nodes, rows) = parse_table_nodes(
+            "<table><tr><td>A</th/>B</td><td>C</td/><th>H</td/>X</th></tr></table>",
+        );
+        assert_eq!(rows, vec![vec!["AB", "C", "HX"]]);
     }
 }

@@ -149,8 +149,8 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
     let mut row = 0usize;
     let mut col_in_row = 0usize;
     let mut seen_tr = false;
-    // 打开中的单元格：(row, col, start, text)
-    let mut open: Option<(usize, usize, usize, String)> = None;
+    // 打开中的单元格：(row, col, start, text, open_tag: "td" | "th")
+    let mut open: Option<(usize, usize, usize, String, &'static str)> = None;
 
     for tok in tokens {
         match tok {
@@ -160,12 +160,15 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                 name,
                 self_closing,
             } => {
-                // td/th/tr/对应闭合/table 闭合都终结当前单元格；<br> 等内层标签不终结
-                let closes = matches!(
-                    name.as_str(),
-                    "td" | "th" | "/td" | "/th" | "tr" | "/tr" | "/table" | "/tbody" | "/thead"
-                );
-                if closes && let Some((r, cl, start, text)) = open.take() {
+                // td/th/tr/table 闭合始终终结当前单元格；`/td` 与 `/th` 按 HTML5 规则仅终结匹配的单元格类型
+                // （避免 `<td>A</th/>B</td>` 里不匹配的 `</th/>` 截断单元格丢掉 `B`）；<br> 等内层标签不终结
+                let closes = match name.as_str() {
+                    "td" | "th" | "tr" | "/tr" | "/table" | "/tbody" | "/thead" => true,
+                    "/td" => matches!(open, Some((_, _, _, _, "td"))),
+                    "/th" => matches!(open, Some((_, _, _, _, "th"))),
+                    _ => false,
+                };
+                if closes && let Some((r, cl, start, text, _)) = open.take() {
                     cells.push(Cell {
                         row: r,
                         col: cl,
@@ -183,6 +186,7 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                         col_in_row = 0;
                     }
                     "td" | "th" => {
+                        let cell_tag = if name == "th" { "th" } else { "td" };
                         if self_closing {
                             cells.push(Cell {
                                 row,
@@ -192,7 +196,7 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                                 text: String::new(),
                             });
                         } else {
-                            open = Some((row, col_in_row, tag_close + 1, String::new()));
+                            open = Some((row, col_in_row, tag_close + 1, String::new(), cell_tag));
                         }
                         col_in_row += 1;
                     }
@@ -200,13 +204,13 @@ pub(crate) fn parse_cells(s: &str) -> Vec<Cell> {
                 }
             }
             HtmlToken::Text { start, end } => {
-                if let Some((_, _, _, text)) = &mut open {
+                if let Some((_, _, _, text, _)) = &mut open {
                     text.extend(&chars[start..end]);
                 }
             }
         }
     }
-    if let Some((r, cl, start, text)) = open.take() {
+    if let Some((r, cl, start, text, _)) = open.take() {
         cells.push(Cell {
             row: r,
             col: cl,
@@ -880,5 +884,13 @@ mod tests {
         assert!(length_ratio_ok(2, 2));
         assert!(length_ratio_ok(3, 4));
         assert!(length_ratio_ok(7, 7));
+    }
+
+    #[test]
+    fn parse_cells_ignores_mismatched_cell_closers() {
+        let cells =
+            parse_cells("<table><tr><td>A</th/>B</td><td>C</td/><th>H</td/>X</th></tr></table>");
+        let texts: Vec<&str> = cells.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["AB", "C", "HX"]);
     }
 }

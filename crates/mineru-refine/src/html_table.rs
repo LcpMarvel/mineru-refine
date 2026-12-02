@@ -210,10 +210,10 @@ fn is_valid_bare_attr(attr: &[char]) -> bool {
         && suffix.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td 列名=>`）时的属性名合法性校验：
+/// 表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td 列名=>`）及无引号属性值字面引号放行的属性名合法性校验：
 /// - 优先沿用 `is_valid_bare_attr`（覆盖所有严格 ASCII 属性名含 `_` 以及合法 `data-*`）；
 /// - `data-*` 若未通过后缀校验（如 `<td data-···=>`、`<td data-…=>`）直接拒绝，防占位符造出幽灵单元格；
-/// - 非 `data-*` 的普通 Unicode 属性名（如 `<td 列名=>`）要求合法标识符字符且至少含一个字母/数字。
+/// - 其余属性名须以 ASCII 合法首字符或 Unicode 字母/数字开头（拦住 `--field-separator` 等命令行选项），且主体仅含合法标识符字符。
 fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
     if is_valid_bare_attr(attr) {
         return true;
@@ -221,7 +221,15 @@ fn is_valid_empty_assigned_attr(attr: &[char]) -> bool {
     if has_data_prefix(attr) {
         return false;
     }
-    !attr.is_empty()
+    let Some((&first, _)) = attr.split_first() else {
+        return false;
+    };
+    let valid_start = if first.is_ascii() {
+        is_strict_ascii_attr_start(first)
+    } else {
+        first.is_alphanumeric()
+    };
+    valid_start
         && attr.iter().all(|&c| is_bare_data_attr_suffix_char(c))
         && attr.iter().any(|c| c.is_alphanumeric())
 }
@@ -236,9 +244,10 @@ enum TagState {
     AttrName(usize),
     /// `(attr_start, attr_end)`
     AfterAttrName(usize, usize),
-    /// `attr_ok`：记录 `=` 前的属性名是否通过缺值容错校验（保留 `<td rowspan=>`/`<td 列名=>`，拦住 `<td data-…=>`）
+    /// `attr_ok`：记录 `=` 前的属性名是否通过合理性校验（保留 `<td rowspan=>`/`<td 列名=>`/`style=font-family:'Arial'`，拦住 `<td data-…=>` 与 `--field-separator=$'\t'`）
     BeforeAttrValue(bool),
-    UnquotedValue,
+    /// `attr_ok`：继承自 `BeforeAttrValue`，控制是否放行无引号属性值里的字面引号
+    UnquotedValue(bool),
     /// `(quote_char, quote_open_idx)`
     QuotedValue(char, usize),
 }
@@ -459,9 +468,9 @@ fn find_html_tag_end_with_hint(
                     return (is_table_tag && attr_ok).then_some((j, false, has_attr_value));
                 }
                 has_attr_value = true;
-                state = TagState::UnquotedValue;
+                state = TagState::UnquotedValue(attr_ok);
             }
-            TagState::UnquotedValue => {
+            TagState::UnquotedValue(attr_ok) => {
                 if c == '>' {
                     return Some((j, false, has_attr_value));
                 }
@@ -469,8 +478,9 @@ fn find_html_tag_end_with_hint(
                     state = TagState::AttrSpace;
                     continue;
                 }
-                // 按 HTML5 无引号属性值规则，字面引号（如 `style=font-family:'Arial'`）属于值内容，仅遇 `<` 放弃
-                if c == '<' {
+                // 按 HTML5 无引号属性值规则，合理属性名后的字面引号（如 `style=font-family:'Arial'`）属于值内容；
+                // 选项式非法属性名（如 shell 命令 `sort <input --field-separator=$'\t' >output`）遇引号仍拒绝。
+                if c == '<' || (!attr_ok && matches!(c, '"' | '\'')) {
                     return None;
                 }
             }
@@ -967,11 +977,13 @@ mod tests {
 
         // 5) 多属性分别带引号内的 `</td>` 与 `<td>`（如 `title="Close with </td>" data-example="<td>"`）
         //    按 HTML5 规范属于引号属性值，绝不得被拆成幽灵单元格；
-        //    同时兼容畸形尾斜杠闭合 `</td/>` / `</td />`、含 ZWNJ 的 `data-می‌رود` 裸属性、以及无引号属性值内字面引号 `style=font-family:'Arial'`
+        //    同时兼容畸形尾斜杠闭合 `</td/>` / `</td />`、含 ZWNJ 的 `data-می‌رود` 裸属性、
+        //    无引号属性值内字面引号 `style=font-family:'Arial'`，并保护 shell 重定向 `sort <input --field-separator=$'\t' >output`
         let extra = "<table><tr>\
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td style=font-family:'Arial'>字面引号值</td>\
+            <td>sort <input --field-separator=$'\\t' >output</td>\
             </tr></table>";
         let ex_chars: Vec<char> = extra.chars().collect();
         let ex_tokens = scan_html_tokens(&ex_chars);
@@ -983,9 +995,9 @@ mod tests {
             .iter()
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
-        assert_eq!(ex_td_opens, 3, "应恰有 3 个 td（独立引号属性不得拆出新格）");
+        assert_eq!(ex_td_opens, 4, "应恰有 4 个 td（独立引号属性不得拆出新格）");
         assert_eq!(
-            ex_td_closes, 3,
+            ex_td_closes, 4,
             "尾斜杠闭合 `</td/>` 与 `</td />` 均应识别为 /td"
         );
         let ex_texts: Vec<String> = ex_tokens
@@ -995,6 +1007,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(ex_texts, vec!["完整属性文本", "波斯数据属性", "字面引号值"]);
+        assert_eq!(
+            ex_texts,
+            vec![
+                "完整属性文本",
+                "波斯数据属性",
+                "字面引号值",
+                "sort <input --field-separator=$'\\t' >output",
+            ]
+        );
     }
 }
