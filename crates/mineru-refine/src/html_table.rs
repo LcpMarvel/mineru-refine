@@ -268,10 +268,10 @@ fn is_deferrable_open_bare_attr(attr: &[char]) -> bool {
 fn encode_attr_memo_mode(
     is_closing: bool,
     is_table_tag: bool,
-    has_attr_value: bool,
+    has_quoted_attr_value: bool,
     has_suspect_bare_attr: bool,
 ) -> u8 {
-    let validity_state = if has_attr_value {
+    let validity_state = if has_quoted_attr_value {
         0u8
     } else if has_suspect_bare_attr {
         2u8
@@ -475,9 +475,10 @@ fn find_html_tag_end_inner(
     let mut tag_has_custom_only = false;
     let mut is_table_tag = false;
     let mut has_attr_value = false;
-    // 起始标签上出现非标准但可延迟判定的裸属性（如 `<td 隐藏 title="Use <td> here">`）时不提前打断，
-    // 待扫完整个属性列表后再按 `!has_suspect_bare_attr || has_attr_value` 决定是否放行：
-    // 含显式 `attr=val` 的真实 HTML 标签完整保留，无赋值的 OCR 比较式（`t<tr 且 t>0`、`x<y 且 y>0`）仍拒绝。
+    // 是否已完成至少一个带引号的属性值（如 `title="Use <td> here"`）；
+    // 起始标签上出现非标准裸属性（如 `隐藏` 或 `且`）时，仅在存在已完成引号属性值时才放行，
+    // 从而保留 `<td 隐藏 title="Use <td> here">`，同时拦住无引号 OCR 比较式（`t<tr 且 u=v 且 z>0`、`t<tr 且 u=>0`）。
+    let mut has_quoted_attr_value = false;
     let mut has_suspect_bare_attr = false;
     // 仅当本次扫描曾在引号属性值内跨过后续 `<` 候选时，后续候选才可能重新踏入本次访问过的 AttrName 起点
     let mut crossed_lt_in_quote = false;
@@ -515,7 +516,7 @@ fn find_html_tag_end_inner(
             }
             TagState::ClosingSpace => {
                 if c == '>' {
-                    return (!has_suspect_bare_attr || has_attr_value).then_some((
+                    return (!has_suspect_bare_attr || has_quoted_attr_value).then_some((
                         j,
                         !is_closing,
                         has_attr_value,
@@ -528,7 +529,7 @@ fn find_html_tag_end_inner(
             }
             TagState::AttrSpace => {
                 if c == '>' {
-                    return (!has_suspect_bare_attr || has_attr_value).then_some((
+                    return (!has_suspect_bare_attr || has_quoted_attr_value).then_some((
                         j,
                         false,
                         has_attr_value,
@@ -545,7 +546,7 @@ fn find_html_tag_end_inner(
                     let mode = encode_attr_memo_mode(
                         is_closing,
                         is_table_tag,
-                        has_attr_value,
+                        has_quoted_attr_value,
                         has_suspect_bare_attr,
                     );
                     if hint.failed_attr_start.contains(&(j, mode)) {
@@ -589,7 +590,7 @@ fn find_html_tag_end_inner(
                         has_suspect_bare_attr = true;
                     }
                     if c == '>' {
-                        return (!has_suspect_bare_attr || has_attr_value).then_some((
+                        return (!has_suspect_bare_attr || has_quoted_attr_value).then_some((
                             j,
                             false,
                             has_attr_value,
@@ -625,7 +626,7 @@ fn find_html_tag_end_inner(
                     has_suspect_bare_attr = true;
                 }
                 if c == '>' {
-                    return (!has_suspect_bare_attr || has_attr_value).then_some((
+                    return (!has_suspect_bare_attr || has_quoted_attr_value).then_some((
                         j,
                         false,
                         has_attr_value,
@@ -639,7 +640,7 @@ fn find_html_tag_end_inner(
                     let mode = encode_attr_memo_mode(
                         is_closing,
                         is_table_tag,
-                        has_attr_value,
+                        has_quoted_attr_value,
                         has_suspect_bare_attr,
                     );
                     if hint.failed_attr_start.contains(&(j, mode)) {
@@ -678,15 +679,22 @@ fn find_html_tag_end_inner(
                 }
                 if c == '>' {
                     // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td 列名=>`），避免丢掉单元格边界；
-                    // 仅放行属性名本身合法的表格标签，拦住正文占位符 `<td data-…=>` / `<td data-···=>` 与非表格 `x<y a=>z`。
-                    return (is_table_tag && empty_ok).then_some((j, false, has_attr_value));
+                    // 若前面存在可疑裸属性则同样要求已有完成的引号属性值（拦住 `t<tr 且 u=>0`）。
+                    return (is_table_tag
+                        && empty_ok
+                        && (!has_suspect_bare_attr || has_quoted_attr_value))
+                        .then_some((j, false, has_attr_value));
                 }
                 has_attr_value = true;
                 state = TagState::UnquotedValue;
             }
             TagState::UnquotedValue => {
                 if c == '>' {
-                    return Some((j, false, has_attr_value));
+                    return (!has_suspect_bare_attr || has_quoted_attr_value).then_some((
+                        j,
+                        false,
+                        has_attr_value,
+                    ));
                 }
                 if is_html_whitespace(c) {
                     state = TagState::AttrSpace;
@@ -699,6 +707,7 @@ fn find_html_tag_end_inner(
             }
             TagState::QuotedValue(q, _) => {
                 if c == q {
+                    has_quoted_attr_value = true;
                     state = TagState::AttrSpace;
                     unquoted_scan_from = j + 1;
                 } else if c == '<' {
@@ -1200,6 +1209,7 @@ mod tests {
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
             <td 隐藏 title=\"Use <td> here\">裸属性加引号属性</td>\
+            <td>t<tr 且 u=v 且 z>0 与 t<tr 且 u=>0</td>\
             <td>A</td 隐藏 title=\"<td>\"><td>B</td -label title=\"<td>\">\
             <td>R</td data-range-1..5 title=\"<td>\"><td>S</td ±>\
             <td>Use </td data-…>, </td data-…=>, </td data-..>, </td ...> and </td ···> literally</td>\
@@ -1222,12 +1232,20 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 17,
-            "应恰有 17 个 td（含 `<td 隐藏 title=\"Use <td> here\">`、残留属性闭合与无引号字面引号均不得丢格或拆出新格）"
+            ex_td_opens, 18,
+            "应恰有 18 个 td（含 `<td 隐藏 title=\"Use <td> here\">`、残留属性闭合与无引号字面引号均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 16,
+            ex_td_closes, 17,
             "闭合标签占位符 `</td data-…>` / `</td data-…=>` / `</td ...>` 不得误判为 /td（其中 1 格省略闭合）"
+        );
+        let ex_tr_opens = ex_tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "tr"))
+            .count();
+        assert_eq!(
+            ex_tr_opens, 0,
+            "含可疑裸属性的无引号比较式 `t<tr 且 u=v 且 z>0` / `t<tr 且 u=>0` 不得误判为 <tr>"
         );
         assert!(
             ex_tokens
@@ -1250,6 +1268,7 @@ mod tests {
                 "完整属性文本",
                 "波斯数据属性",
                 "裸属性加引号属性",
+                "t<tr 且 u=v 且 z>0 与 t<tr 且 u=>0",
                 "A",
                 "B",
                 "R",
