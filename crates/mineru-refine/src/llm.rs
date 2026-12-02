@@ -220,7 +220,8 @@ pub trait LoadImage: Send + Sync {
     async fn load(&self, img_path: &str) -> Option<Vec<u8>>;
 }
 
-/// 便捷构造：以 base_dir 为根的只读图片访问器（img_path 缺失/读取失败 → None，绝不抛）。
+/// 便捷构造：以 base_dir 为根的只读图片访问器（img_path 缺失/越界/读取失败 → None，绝不抛）。
+/// 防御路径穿越：拒绝绝对路径、`..` 与越出 base_dir 的符号链接。
 pub struct ImageDirLoader {
     base_dir: PathBuf,
 }
@@ -236,7 +237,37 @@ impl ImageDirLoader {
 #[async_trait]
 impl LoadImage for ImageDirLoader {
     async fn load(&self, img_path: &str) -> Option<Vec<u8>> {
-        tokio::fs::read(self.base_dir.join(img_path)).await.ok()
+        use std::path::{Component, Path};
+
+        if img_path.is_empty() || img_path.contains('\0') {
+            return None;
+        }
+        let rel = Path::new(img_path);
+        if rel.is_absolute() {
+            return None;
+        }
+        let mut has_normal = false;
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(_) => has_normal = true,
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        if !has_normal {
+            return None;
+        }
+
+        let canon_base = tokio::fs::canonicalize(&self.base_dir).await.ok()?;
+        let canon_path = tokio::fs::canonicalize(canon_base.join(rel)).await.ok()?;
+        if !canon_path.starts_with(&canon_base) {
+            return None;
+        }
+        let meta = tokio::fs::metadata(&canon_path).await.ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        tokio::fs::read(&canon_path).await.ok()
     }
 }
 
@@ -1478,5 +1509,67 @@ mod tests {
             "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
         );
         assert_eq!(parse_retry_after(&h), None);
+    }
+
+    #[tokio::test]
+    async fn image_dir_loader_blocks_traversal_and_symlink_escape() {
+        struct TempCleanup(PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "mineru_refine_img_loader_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _cleanup = TempCleanup(root.clone());
+        let base = root.join("doc");
+        let images = base.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("ok.jpg"), b"ok-bytes").unwrap();
+        std::fs::write(root.join("secret.txt"), b"outside").unwrap();
+
+        let loader = ImageDirLoader::new(&base);
+        assert_eq!(
+            loader.load("images/ok.jpg").await.as_deref(),
+            Some(b"ok-bytes".as_slice())
+        );
+        assert_eq!(
+            loader.load("./images/ok.jpg").await.as_deref(),
+            Some(b"ok-bytes".as_slice())
+        );
+
+        // 空路径 / 目录 / 绝对路径 / 父目录穿越全拒绝
+        assert!(loader.load("").await.is_none());
+        assert!(loader.load(".").await.is_none());
+        assert!(loader.load("images").await.is_none());
+        assert!(loader.load("images/ok.jpg\0").await.is_none());
+        assert!(
+            loader
+                .load(root.join("secret.txt").to_str().unwrap())
+                .await
+                .is_none()
+        );
+        assert!(loader.load("../secret.txt").await.is_none());
+        assert!(loader.load("images/../../secret.txt").await.is_none());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("secret.txt"), images.join("escape.jpg")).unwrap();
+            std::os::unix::fs::symlink(images.join("ok.jpg"), images.join("inner_link.jpg"))
+                .unwrap();
+            assert!(loader.load("images/escape.jpg").await.is_none());
+            assert_eq!(
+                loader.load("images/inner_link.jpg").await.as_deref(),
+                Some(b"ok-bytes".as_slice())
+            );
+        }
     }
 }
