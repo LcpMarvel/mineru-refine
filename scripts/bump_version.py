@@ -23,16 +23,22 @@ SEMVER_RE = re.compile(r"\d+\.\d+\.\d+(-[\w.]+)?")
 def sync_plugin(version: str) -> None:
     plugin_dir = ROOT / "plugin/scripts"
     plugin_pkg_path = plugin_dir / "package.json"
-    orig_text = plugin_pkg_path.read_text()
-    plugin_pkg = json.loads(orig_text)
+    plugin_lock_path = plugin_dir / "bun.lock"
+    orig_pkg = plugin_pkg_path.read_bytes()
+    orig_lock = plugin_lock_path.read_bytes() if plugin_lock_path.exists() else None
+    plugin_pkg = json.loads(orig_pkg.decode("utf-8"))
     if "dependencies" not in plugin_pkg or "mineru-refine" not in plugin_pkg["dependencies"]:
         sys.exit("plugin/scripts/package.json 缺少 dependencies.mineru-refine")
     plugin_pkg["dependencies"]["mineru-refine"] = f"^{version}"
-    plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2, ensure_ascii=False) + "\n")
     try:
+        plugin_pkg_path.write_text(json.dumps(plugin_pkg, indent=2, ensure_ascii=False) + "\n")
         subprocess.run(["bun", "install", "--lockfile-only"], cwd=plugin_dir, check=True)
-    except Exception:
-        plugin_pkg_path.write_text(orig_text)
+    except BaseException:
+        plugin_pkg_path.write_bytes(orig_pkg)
+        if orig_lock is None:
+            plugin_lock_path.unlink(missing_ok=True)
+        else:
+            plugin_lock_path.write_bytes(orig_lock)
         raise
     print(f"✅ plugin/scripts/package.json 与 bun.lock 已同步为 ^{version}")
 

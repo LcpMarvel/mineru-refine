@@ -220,6 +220,17 @@ pub fn clear_refine_cache() {
     lock_cache().clear();
 }
 
+/// 存在因 LLM/视觉瞬态故障被搁置的疑点时不写入缓存，
+/// 避免上游恢复后同 sha256 重试永远命中残缺结果。
+fn should_cache_result(result: &RefineResult) -> bool {
+    !result.report.fail_open
+        && !result
+            .report
+            .dismissed_suspects
+            .iter()
+            .any(|d| matches!(d.reason.as_str(), "llm_error" | "vision_error"))
+}
+
 /// 按 `model_config.vision` 或环境变量构造默认视觉客户端（供核心与绑定层复用）。
 pub fn build_default_vision(
     model_config: Option<&crate::genai_llm::ModelConfig>,
@@ -322,7 +333,9 @@ pub async fn refine(items: Vec<MineruItem>, opts: RefineOptions) -> RefineResult
         .await;
     match attempt {
         Ok(Ok(result)) => {
-            if let Some(k) = key {
+            if let Some(k) = key
+                && should_cache_result(&result)
+            {
                 lock_cache().insert(k, result.clone());
             }
             result
@@ -658,5 +671,49 @@ mod tests {
         assert_eq!(big.order.len(), MAX_CACHE_ENTRIES);
         assert!(big.get("k0").is_none());
         assert!(big.get(&format!("k{}", MAX_CACHE_ENTRIES + 49)).is_some());
+    }
+
+    #[test]
+    fn transient_error_results_are_not_cached() {
+        let mut clean = dummy_result(1);
+        assert!(should_cache_result(&clean));
+
+        clean
+            .report
+            .dismissed_suspects
+            .push(crate::types::DismissedSuspect {
+                kind: "pseudo_heading".into(),
+                item_id: "it_0001".into(),
+                reason: "llm_dismiss".into(),
+                detail: "真标题".into(),
+                evidence: String::new(),
+            });
+        assert!(should_cache_result(&clean));
+
+        let mut llm_err = clean.clone();
+        llm_err
+            .report
+            .dismissed_suspects
+            .push(crate::types::DismissedSuspect {
+                kind: "pseudo_heading".into(),
+                item_id: "it_0002".into(),
+                reason: "llm_error".into(),
+                detail: "timeout".into(),
+                evidence: String::new(),
+            });
+        assert!(!should_cache_result(&llm_err));
+
+        let mut vis_err = clean;
+        vis_err
+            .report
+            .dismissed_suspects
+            .push(crate::types::DismissedSuspect {
+                kind: "split_table".into(),
+                item_id: "it_0003".into(),
+                reason: "vision_error".into(),
+                detail: "503".into(),
+                evidence: String::new(),
+            });
+        assert!(!should_cache_result(&vis_err));
     }
 }

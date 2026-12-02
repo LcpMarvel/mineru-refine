@@ -601,7 +601,10 @@ pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> Degrade
 
     let mut i = 0usize;
     while i < old_items.len() {
-        let mut r = old_items[i].take().expect("索引仅消费一次");
+        let Some(mut r) = old_items[i].take() else {
+            i += 1;
+            continue;
+        };
         i += 1;
 
         let Some(body) = r.item.table_body() else {
@@ -624,26 +627,25 @@ pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> Degrade
                 continue;
             }
 
-            // 回收紧跟在合并表之后的连续页间家具中属于本次合并跨越的那部分，按原始页序插回各图之间。
+            // 按已记录的家具 ID 从后续项中回收被合并挪到表后的页间家具（即便期间被 extractCaption(after) 插入了标题块也能正确找回），
+            // 还原回各来源页图之间的原始位置。
             let claimed_ids: HashSet<&str> = r
                 .merged_sources
                 .iter()
                 .flat_map(|s| s.preceding_furniture_ids.iter().map(String::as_str))
                 .collect();
             let mut claimed_furniture: HashMap<String, RefItem> = HashMap::new();
-            let mut trailing_unclaimed: Vec<RefItem> = Vec::new();
             if !claimed_ids.is_empty() {
-                while i < old_items.len()
-                    && old_items[i]
-                        .as_ref()
-                        .is_some_and(|next| is_page_furniture(next.item.item_type()))
-                {
-                    let furn = old_items[i].take().expect("已判 is_some");
-                    i += 1;
-                    if claimed_ids.contains(furn.id.as_str()) {
+                for slot in &mut old_items[i..] {
+                    if let Some(item_ref) = slot.as_ref()
+                        && is_page_furniture(item_ref.item.item_type())
+                        && claimed_ids.contains(item_ref.id.as_str())
+                    {
+                        let furn = slot.take().expect("已判 is_some");
                         claimed_furniture.insert(furn.id.clone(), furn);
-                    } else {
-                        trailing_unclaimed.push(furn);
+                        if claimed_furniture.len() == claimed_ids.len() {
+                            break;
+                        }
                     }
                 }
             }
@@ -694,7 +696,6 @@ pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> Degrade
                     merged_sources: Vec::new(),
                 });
             }
-            out_items.extend(trailing_unclaimed);
 
             outcome.removed_spans.push(RemovedSpan {
                 item_id: r.id.clone(),

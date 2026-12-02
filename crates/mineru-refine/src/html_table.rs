@@ -69,44 +69,215 @@ pub(crate) enum HtmlToken {
     Text { start: usize, end: usize },
 }
 
-/// 判断 `chars[open] == '<'` 是否真正开启一个 HTML 标签并返回闭合 `>` 的字符下标。
-/// 要求 `<` 后紧跟 ASCII 字母、`/` + ASCII 字母、或 `!`：
-/// - 注释 `<!-- ... -->` 扫描至配对 `-->`；
-/// - 常规标签跟踪双引号/单引号属性值（兼容 `<td title="p < 0.05">`、`<td title="a > b">`），
-///   引号外遇到 `<` 则判为未闭合小于号（保留 `<td>误差 < 5%</td>`、`<td>x<y</td>` 等正文内容）。
-pub(crate) fn find_html_tag_end(chars: &[char], open: usize) -> Option<usize> {
+/// 扫描提示：记录已知无法闭合的边界，保证畸形 HTML（如海量未闭合 `<!--` 或 `<a`）仍保持 O(N) 线性时间。
+#[derive(Default)]
+struct ScanHint {
+    no_comment_close: bool,
+    no_tag_close: bool,
+    no_double_quote: bool,
+    no_single_quote: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagState {
+    TagName,
+    ClosingSpace,
+    AttrSpace,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    UnquotedValue,
+    QuotedValue(char),
+}
+
+/// 判断 `chars[open] == '<'` 是否真正开启一个合法 HTML 标签并返回闭合 `>` 的字符下标。
+/// - 注释 `<!-- ... -->` 扫描至配对 `-->`（失败后通过 `hint` 记忆，避免 O(N²) 重复扫描）；
+/// - 常规标签按 HTML 属性状态机解析：只在 `attr=` 后的属性值位置进入引号模式
+///   （兼容 `<td title="p < 0.05">`、`<td title="a > b">`），绝不在 OCR 正文比较式
+///   `<td>x<y'</td><td>y'>0</td>` 里的孤立引号处误入引号模式吞掉 `</td><td>` 边界。
+fn find_html_tag_end_with_hint(chars: &[char], open: usize, hint: &mut ScanHint) -> Option<usize> {
     if chars.get(open) != Some(&'<') {
         return None;
     }
     let next = *chars.get(open + 1)?;
     if next == '!' && chars[open..].starts_with(&['<', '!', '-', '-']) {
+        if hint.no_comment_close {
+            return None;
+        }
         for j in (open + 4)..chars.len().saturating_sub(2) {
             if chars[j] == '-' && chars[j + 1] == '-' && chars[j + 2] == '>' {
                 return Some(j + 2);
             }
         }
+        hint.no_comment_close = true;
         return None;
     }
-    let valid_start = next.is_ascii_alphabetic()
-        || (next == '/' && chars.get(open + 2).is_some_and(char::is_ascii_alphabetic))
-        || next == '!';
-    if !valid_start {
+    if hint.no_tag_close {
         return None;
     }
-    let mut quote: Option<char> = None;
-    for (j, &c) in chars.iter().enumerate().skip(open + 2) {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
+    let is_closing = next == '/';
+    let name_start = if is_closing {
+        if !chars.get(open + 2).is_some_and(char::is_ascii_alphabetic) {
+            return None;
+        }
+        open + 2
+    } else if next.is_ascii_alphabetic() {
+        open + 1
+    } else if next == '!' {
+        // 其它声明（如 <!DOCTYPE ...>）：扫描到首个 `>`，遇 `<` 立即放弃
+        for (j, &c) in chars.iter().enumerate().skip(open + 2) {
+            if c == '>' {
+                return Some(j);
             }
-            continue;
+            if c == '<' {
+                return None;
+            }
         }
-        match c {
-            '"' | '\'' => quote = Some(c),
-            '>' => return Some(j),
-            '<' => return None,
-            _ => {}
+        hint.no_tag_close = true;
+        return None;
+    } else {
+        return None;
+    };
+
+    let mut state = TagState::TagName;
+    for (j, &c) in chars.iter().enumerate().skip(name_start) {
+        match state {
+            TagState::TagName => {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | ':') {
+                    continue;
+                }
+                if c == '>' {
+                    return Some(j);
+                }
+                if c == '/' && !is_closing {
+                    state = TagState::ClosingSpace;
+                    continue;
+                }
+                if c.is_whitespace() {
+                    state = if is_closing {
+                        TagState::ClosingSpace
+                    } else {
+                        TagState::AttrSpace
+                    };
+                    continue;
+                }
+                // 标签名后紧跟 `'`、`"`、`<` 或其它非法字符（如 `x<y'`）→ 非 HTML 标签
+                return None;
+            }
+            TagState::ClosingSpace => {
+                if c == '>' {
+                    return Some(j);
+                }
+                if c.is_whitespace() {
+                    continue;
+                }
+                return None;
+            }
+            TagState::AttrSpace => {
+                if c == '>' {
+                    return Some(j);
+                }
+                if c.is_whitespace() {
+                    continue;
+                }
+                if c == '/' {
+                    state = TagState::ClosingSpace;
+                    continue;
+                }
+                if c.is_ascii_alphabetic() || matches!(c, '_' | ':') {
+                    state = TagState::AttrName;
+                    continue;
+                }
+                return None;
+            }
+            TagState::AttrName => {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.') {
+                    continue;
+                }
+                if c == '=' {
+                    state = TagState::BeforeAttrValue;
+                    continue;
+                }
+                if c == '>' {
+                    return Some(j);
+                }
+                if c == '/' {
+                    state = TagState::ClosingSpace;
+                    continue;
+                }
+                if c.is_whitespace() {
+                    state = TagState::AfterAttrName;
+                    continue;
+                }
+                return None;
+            }
+            TagState::AfterAttrName => {
+                if c == '=' {
+                    state = TagState::BeforeAttrValue;
+                    continue;
+                }
+                if c == '>' {
+                    return Some(j);
+                }
+                if c == '/' {
+                    state = TagState::ClosingSpace;
+                    continue;
+                }
+                if c.is_whitespace() {
+                    continue;
+                }
+                if c.is_ascii_alphabetic() || matches!(c, '_' | ':') {
+                    state = TagState::AttrName;
+                    continue;
+                }
+                return None;
+            }
+            TagState::BeforeAttrValue => {
+                if c.is_whitespace() {
+                    continue;
+                }
+                if c == '"' {
+                    if hint.no_double_quote {
+                        return None;
+                    }
+                    state = TagState::QuotedValue('"');
+                    continue;
+                }
+                if c == '\'' {
+                    if hint.no_single_quote {
+                        return None;
+                    }
+                    state = TagState::QuotedValue('\'');
+                    continue;
+                }
+                if c == '<' || c == '>' {
+                    return None;
+                }
+                state = TagState::UnquotedValue;
+            }
+            TagState::UnquotedValue => {
+                if c == '>' {
+                    return Some(j);
+                }
+                if c.is_whitespace() {
+                    state = TagState::AttrSpace;
+                    continue;
+                }
+                if matches!(c, '<' | '"' | '\'') {
+                    return None;
+                }
+            }
+            TagState::QuotedValue(q) => {
+                if c == q {
+                    state = TagState::AttrSpace;
+                }
+            }
         }
+    }
+    match state {
+        TagState::QuotedValue('"') => hint.no_double_quote = true,
+        TagState::QuotedValue('\'') => hint.no_single_quote = true,
+        _ => hint.no_tag_close = true,
     }
     None
 }
@@ -138,15 +309,16 @@ fn parse_tag_meta(chars: &[char], open: usize, close: usize) -> (String, bool) {
     (name, self_closing)
 }
 
-/// 将表格 HTML 的字符切片切分为 `Tag` 与 `Text` token 序列（不 panic，畸形 HTML 容错）。
+/// 将表格 HTML 的字符切片切分为 `Tag` 与 `Text` token 序列（不 panic，畸形 HTML 容错且线性时间）。
 pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
     let mut i = 0usize;
     let mut text_start: Option<usize> = None;
+    let mut hint = ScanHint::default();
 
     while i < chars.len() {
         if chars[i] == '<'
-            && let Some(close) = find_html_tag_end(chars, i)
+            && let Some(close) = find_html_tag_end_with_hint(chars, i, &mut hint)
         {
             if let Some(start) = text_start.take() {
                 tokens.push(HtmlToken::Text { start, end: i });
@@ -242,5 +414,42 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec!["显著", "对照"]);
+    }
+
+    #[test]
+    fn scan_html_tokens_keeps_cell_boundary_on_unescaped_comparison_with_quotes() {
+        // 回归：连续两个 OCR 单元格含 `x<y'` 与 `y'>0` 时，绝不能把 `<y'</td><td>y'>` 误吞成单个标签
+        let html = "<table><tr><td>x<y'</td><td>y'>0</td></tr></table>";
+        let chars: Vec<char> = html.chars().collect();
+        let tokens = scan_html_tokens(&chars);
+        let texts: Vec<String> = tokens
+            .iter()
+            .filter_map(|t| match t {
+                HtmlToken::Text { start, end } => Some(chars[*start..*end].iter().collect()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["x<y'", "y'>0"]);
+        let td_closes = tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
+            .count();
+        assert_eq!(td_closes, 2);
+    }
+
+    #[test]
+    fn scan_html_tokens_handles_many_unclosed_comments_in_linear_time() {
+        let mut html = String::from("<table><tr><td>");
+        for _ in 0..5000 {
+            html.push_str("<!--");
+        }
+        html.push_str("</td></tr></table>");
+        let chars: Vec<char> = html.chars().collect();
+        let tokens = scan_html_tokens(&chars);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
+        );
     }
 }

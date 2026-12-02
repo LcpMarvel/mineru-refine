@@ -703,4 +703,92 @@ mod degrade {
             ]
         );
     }
+
+    #[test]
+    fn merged_garbled_table_restores_furniture_even_after_extract_caption_after() {
+        use mineru_refine::ops::{ApplyContext, ApplyResult, apply_op_checked};
+        use mineru_refine::types::{ExtractPosition, OpCall};
+        use std::collections::HashSet;
+
+        let docs = items_of(json!([
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>代格</td><td>目择值</td><td>比校方式</td><td>数据来酒</td></tr><tr><td>数更来潭</td><td>楼心</td><td>道术率</td><td>系计数据</td></tr></table>",
+                "table_caption": ["表4 跨页表", "4.6 后续小节标题"],
+                "img_path": "images/p0.jpg",
+                "page_idx": 0,
+                "bbox": [10, 500, 900, 900],
+            },
+            { "type": "footer", "text": "第1页页脚", "page_idx": 0, "bbox": [10, 950, 900, 980] },
+            { "type": "header", "text": "第2页页眉", "page_idx": 1, "bbox": [10, 10, 900, 40] },
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>合格军</td><td>数更来潭</td><td>楼心</td><td>目择值</td></tr><tr><td>比校方式</td><td>数据来酒</td><td>道术率</td><td>代格</td></tr></table>",
+                "img_path": "images/p1.jpg",
+                "page_idx": 1,
+                "bbox": [10, 50, 900, 500],
+            },
+        ]));
+        let (ref_items, next_id) = assign_ids(&docs);
+        let valid_pages: HashSet<i64> = [0, 1].into_iter().collect();
+        let ctx = ApplyContext {
+            next_id: &next_id,
+            droppable_ids: None,
+            droppable_caption_ids: None,
+            valid_pages: &valid_pages,
+        };
+
+        let ApplyResult::Ok { items: merged, .. } = apply_op_checked(
+            &ref_items,
+            &OpCall::MergeTable {
+                id_a: ref_items[0].id.clone(),
+                id_b: ref_items[3].id.clone(),
+            },
+            &ctx,
+        ) else {
+            panic!("mergeTable 应成功");
+        };
+        // extractCaption(After) 在合并表与被挪走的页间家具之间插入一个标题块
+        let ApplyResult::Ok {
+            items: mut extracted,
+            ..
+        } = apply_op_checked(
+            &merged,
+            &OpCall::ExtractCaption {
+                id: merged[0].id.clone(),
+                caption_index: 1,
+                position: ExtractPosition::After,
+                level: Some(2),
+            },
+            &ctx,
+        )
+        else {
+            panic!("extractCaption 应成功");
+        };
+        assert_eq!(extracted[1].item.text(), Some("4.6 后续小节标题"));
+
+        let log: Logger = Arc::new(|_| {});
+        let deg = degrade_garbled_tables(&mut extracted, &log);
+        assert_eq!(deg.degraded, 1);
+
+        let summary: Vec<(&str, &str)> = extracted
+            .iter()
+            .map(|r| {
+                (
+                    r.item.item_type(),
+                    r.item.img_path().or_else(|| r.item.text()).unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("image", "images/p0.jpg"),
+                ("footer", "第1页页脚"),
+                ("header", "第2页页眉"),
+                ("image", "images/p1.jpg"),
+                ("text", "4.6 后续小节标题"),
+            ]
+        );
+    }
 }
