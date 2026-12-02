@@ -688,3 +688,140 @@ async fn progress_emits_final_frame_when_hitting_max_iterations() {
     assert_eq!(last.iterations, 2, "达到 max_iterations 时应补发收尾进度帧");
     assert_eq!(last.worklist_remaining, 2);
 }
+
+#[tokio::test]
+async fn llm_no_tool_call_nudges_once_and_recovers() {
+    let input = items_of(json!([
+        { "type": "text", "text": "这是一段很长的正文段落被错误地标成了标题级别而且没有编号特征应该触发伪标题探测。", "text_level": 1, "page_idx": 0, "bbox": bbox(0) },
+    ]));
+    let (ref_items, next_id) = assign_ids(&input);
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_c = calls.clone();
+    let chat = FnChat::new(move |messages: &[Message], _: &Value| {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            return Ok(ChatResult {
+                message: mineru_refine::llm::AssistantMessage {
+                    content: Some("这是一个伪标题，应该降级。".into()),
+                    tool_calls: None,
+                },
+                finish_reason: "stop".into(),
+                usage: Default::default(),
+            });
+        }
+        let saw_nudge = messages.iter().any(
+            |m| matches!(m, Message::User { content } if content.contains("没有调用任何工具")),
+        );
+        assert!(saw_nudge, "第二次调用前应注入轻推提示");
+        let (_, id, _) = parse_suspect(common::first_user_content(messages))?;
+        Ok(call(
+            "demote",
+            json!({ "id": id, "reason": "轻推后正常降级" }),
+        ))
+    });
+    let r = run_loop(
+        ref_items,
+        next_id,
+        opts(Arc::new(chat), 1, DEFAULT_MAX_ROUNDS),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(r.op_counts.get("demote"), Some(&1));
+    assert_eq!(r.dismissed, 0);
+}
+
+#[tokio::test]
+async fn oscillation_guard_blocks_demote_after_promote() {
+    // 构造 missed_heading → promote 成标题，随后在另一疑点对话中尝试对刚 promote 的块立刻 demote，必须被防震荡拦截。
+    let input = items_of(json!([
+        { "type": "text", "text": "4.5考核方法", "text_level": 2, "page_idx": 0, "bbox": bbox(0) },
+        { "type": "text", "text": "4.6绩效应用", "page_idx": 0, "bbox": bbox(40) },
+        { "type": "text", "text": "这是一段很长的正文段落被错误地标成了标题级别而且没有编号特征应该触发伪标题探测。", "text_level": 1, "page_idx": 0, "bbox": bbox(80) },
+    ]));
+    let (ref_items, next_id) = assign_ids(&input);
+    let blocked = Arc::new(AtomicU64::new(0));
+    let blocked_c = blocked.clone();
+    let chat = FnChat::new(move |messages: &[Message], _: &Value| {
+        let (kind, id, _) = parse_suspect(common::first_user_content(messages))?;
+        if kind == mineru_refine::types::SuspectKind::MissedHeading {
+            return Ok(call(
+                "promote",
+                json!({ "id": id, "level": 2, "reason": "补标标题" }),
+            ));
+        }
+        let last = last_tool_content(messages);
+        if last.contains("防震荡") {
+            blocked_c.fetch_add(1, Ordering::SeqCst);
+            return Ok(call("dismiss", json!({ "id": id, "reason": "被拦后放弃" })));
+        }
+        Ok(call(
+            "demote",
+            json!({ "id": "it_0002", "reason": "试图逆转刚 promote 的块" }),
+        ))
+    });
+    let r = run_loop(
+        ref_items,
+        next_id,
+        opts(Arc::new(chat), 1, DEFAULT_MAX_ROUNDS),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        blocked.load(Ordering::SeqCst),
+        1,
+        "刚 promote 的块禁止立刻 demote"
+    );
+    assert_eq!(r.op_counts.get("promote"), Some(&1));
+    assert!(!r.op_counts.contains_key("demote"));
+}
+
+#[tokio::test]
+async fn conflict_aware_batching_serializes_overlapping_suspects() {
+    // 同一 item 同时命中两个疑点（或后块与另一疑点重叠）：
+    // it_0001 跨页断句（后块=it_0002），同时 it_0002 自身有 residual_markup（HTML 标签）：
+    // 同批不得并发调起两个触碰 it_0002 的单元，应分两轮执行（每轮最多 1 个触碰 it_0002）。
+    let input = items_of(json!([
+        { "type": "text", "text": "这是一段跨页被截断的正文前面没有句末标点", "page_idx": 0, "bbox": bbox(0) },
+        { "type": "text", "text": "继续写完这一句并夹带 <span>残留标签</span>。", "page_idx": 1, "bbox": bbox(0) },
+    ]));
+    let (ref_items, next_id) = assign_ids(&input);
+    let max_in_flight = Arc::new(AtomicU64::new(0));
+    let cur_in_flight = Arc::new(AtomicU64::new(0));
+    let mif = max_in_flight.clone();
+    let cif = cur_in_flight.clone();
+
+    struct TrackConcurrency {
+        cur: Arc<AtomicU64>,
+        max: Arc<AtomicU64>,
+    }
+    #[async_trait]
+    impl ChatClient for TrackConcurrency {
+        async fn chat(&self, messages: &[Message], _: &Value) -> Result<ChatResult, LlmError> {
+            let now = self.cur.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.cur.fetch_sub(1, Ordering::SeqCst);
+            let (_, id, _) = parse_suspect(common::first_user_content(messages))?;
+            Ok(call("dismiss", json!({ "id": id, "reason": "测冲突串行" })))
+        }
+    }
+
+    let r = run_loop(
+        ref_items,
+        next_id,
+        opts(
+            Arc::new(TrackConcurrency { cur: cif, max: mif }),
+            8,
+            DEFAULT_MAX_ROUNDS,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.dismissed, 2);
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        1,
+        "共享 it_0002 的两个疑点不得落入同一并发批次"
+    );
+}

@@ -24,11 +24,11 @@ re!(BULLET_START, r"^\s*[-–—•·●○◦▪‣*①-⑳]");
 // 标题/编号特征开头：第X章/节/条、1. / 1.2 / (一) / 一、 等
 re!(
     HEADING_START,
-    r"^\s*(第\s*[0-9一二三四五六七八九十百]+\s*[章节条款部分篇]|[0-9]+(\.[0-9]+)*[.、\s]|[(（][0-9一二三四五六七八九十]+[)）]|[一二三四五六七八九十]+[、.])"
+    r"^\s*(第\s*[0-9一二三四五六七八九十百零〇]+\s*[章节条款部分篇]|[0-9]+(\.[0-9]+)*[.、\s]|[(（][0-9一二三四五六七八九十]+[)）]|[一二三四五六七八九十]+[、.])"
 );
 re!(
     LEADING_NUMBERING,
-    r"^\s*(第\s*[0-9一二三四五六七八九十百]+\s*[章节条款部分篇]\s*|[0-9]+(\.[0-9]+)*[.、\s]+|[(（][0-9一二三四五六七八九十]+[)）]\s*|[一二三四五六七八九十]+[、.]\s*)"
+    r"^\s*(第\s*[0-9一二三四五六七八九十百零〇]+\s*[章节条款部分篇]\s*|[0-9]+(\.[0-9]+)*[.、\s]+|[(（][0-9一二三四五六七八九十]+[)）]\s*|[一二三四五六七八九十]+[、.]\s*)"
 );
 
 const GIANT_BLOCK_CHARS: usize = 1200;
@@ -46,19 +46,20 @@ re!(
 re!(ESCAPED_DOLLAR, r"\\\$");
 re!(
     GIANT_HEADING_HIT,
-    r"(?:^|\n)\s*(?:[0-9]+(?:\.[0-9]+)*[.、\s]|第\s*[0-9一二三四五六七八九十百]+\s*[章节条款])"
+    r"(?:^|\n)\s*(?:[0-9]+(?:\.[0-9]+)*[.、\s]|第\s*[0-9一二三四五六七八九十百零〇]+\s*[章节条款])"
 );
 re!(COMMA_SEMI, r"[，,；;]");
 re!(
     PAGE_NUMBER_CHARS,
     r"^[\s\d\-–—一二三四五六七八九十之/\\.()（）页第共]+$"
 );
-// 段尾粘连的节标记（跨页 merge 把「[相关文件]」这类独立结构块吸进了上一段的结尾）
+// 段尾粘连的节标记（跨页 merge 把「[相关文件]」这类独立结构块吸进了上一段的结尾）。
+// 刻意保守地限定在真实语料已验证的「[相关…]」模式，避免把正文句末正常的方括号注记（如「[注1]」「[见附件]」）误报为切分疑点。
 re!(TRAILING_MARKER, r"[\[【]相关[^\]】\n]{0,6}[\]】]\s*$");
 // 编号前缀（漏标标题探测用，按数制分三类，括号编号「(1)」是列表标记不参与）
 re!(
     NUM_CHAPTER,
-    r"^\s*第\s*([0-9一二三四五六七八九十百]+)\s*[章节条款部分篇]"
+    r"^\s*第\s*([0-9一二三四五六七八九十百零〇]+)\s*[章节条款部分篇]"
 );
 re!(NUM_CHINESE, r"^\s*([一二三四五六七八九十]+)\s*[、.．]");
 re!(NUM_ARABIC, r"^\s*([0-9]+(?:[.．][0-9]+)*)");
@@ -87,10 +88,8 @@ fn cn_digit(c: char) -> Option<u64> {
     })
 }
 
-/// 中文数字 → 数值（一 ~ 九十九，编号场景够用）。
-fn cn_value(s: &str) -> Option<u64> {
-    let cs: Vec<char> = s.chars().collect();
-    match cs.as_slice() {
+fn cn_under_100(cs: &[char]) -> Option<u64> {
+    match cs {
         ['十'] => Some(10),
         [c] => cn_digit(*c),
         ['十', b] => Some(10 + cn_digit(*b)?),
@@ -98,6 +97,32 @@ fn cn_value(s: &str) -> Option<u64> {
         [a, '十', b] => Some(cn_digit(*a)? * 10 + cn_digit(*b)?),
         _ => None,
     }
+}
+
+/// 中文数字 → 数值（一 ~ 九百九十九，兼容「一百」「一百零五」「一百一十」「二百三十五」等条款/章节编号）。
+fn cn_value(s: &str) -> Option<u64> {
+    let cs: Vec<char> = s.chars().collect();
+    if cs.is_empty() {
+        return None;
+    }
+    if let Some(pos) = cs.iter().position(|&c| c == '百') {
+        let hundreds = match &cs[..pos] {
+            [] => 1,
+            [h] => cn_digit(*h)?,
+            _ => return None,
+        };
+        let rest = &cs[pos + 1..];
+        let rem = match rest {
+            [] => 0,
+            ['零' | '〇', d] => cn_digit(*d)?,
+            ['零' | '〇', tail @ ..] => cn_under_100(tail)?,
+            ['十'] => 10,
+            [d] => cn_digit(*d)? * 10,
+            other => cn_under_100(other)?,
+        };
+        return Some(hundreds * 100 + rem);
+    }
+    cn_under_100(&cs)
 }
 
 /// 解析行首编号 → (编号路径, 数制, 编号在 text 中的字节终点)。
@@ -862,4 +887,33 @@ pub fn detect_items(items: &[MineruItem]) -> Vec<WorkItem> {
         })
         .collect();
     detect(&refs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cn_value_supports_hundreds() {
+        assert_eq!(cn_value("一"), Some(1));
+        assert_eq!(cn_value("十"), Some(10));
+        assert_eq!(cn_value("十五"), Some(15));
+        assert_eq!(cn_value("九十九"), Some(99));
+        assert_eq!(cn_value("百"), Some(100));
+        assert_eq!(cn_value("一百"), Some(100));
+        assert_eq!(cn_value("一百零一"), Some(101));
+        assert_eq!(cn_value("一百〇九"), Some(109));
+        assert_eq!(cn_value("一百十"), Some(110));
+        assert_eq!(cn_value("一百一十"), Some(110));
+        assert_eq!(cn_value("一百一十五"), Some(115));
+        assert_eq!(cn_value("一百五"), Some(150));
+        assert_eq!(cn_value("二百三十五"), Some(235));
+        assert_eq!(cn_value("九百九十九"), Some(999));
+        assert_eq!(cn_value("一百零"), None);
+        assert_eq!(cn_value(""), None);
+
+        let (path, style, _) = parse_numbering("第一百零一条 法律责任").unwrap();
+        assert_eq!(path, vec![101]);
+        assert_eq!(style, NumStyle::Chapter);
+    }
 }

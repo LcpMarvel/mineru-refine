@@ -173,7 +173,7 @@ static TOOLS: LazyLock<Value> = LazyLock::new(|| {
         }},
         { "type": "function", "function": {
             "name": "drop",
-            "description": "删除混入正文的页码/页眉/页脚/水印块。只允许删被探测器标记为 page_artifact 的块。",
+            "description": "删除混入正文的页码/页眉/页脚/水印块或零内容空壳表。只允许删被探测器标记为 page_artifact 或 empty_table 的块。",
             "parameters": { "type": "object", "properties": { "id": id_param, "reason": reason_param.clone() }, "required": ["id"] },
         }},
         { "type": "function", "function": {
@@ -263,7 +263,7 @@ const SYSTEM_PROMPT: &str = r#"你是 MinerU PDF 解析结果的结构修复器�
    - 列表项（-、•、①、(1) 等开头的行）之间绝不 merge——行尾无标点是列表的常态，不是断句。
    - 但 page_artifact 证据若给出「已分类页眉/页脚同文佐证」，说明同文块在别处已被正确分类为页面家具，该块就是漏标的同款 → 应 drop，不要因「像标题」而 dismiss。
    - 同一文本的多处 page_artifact 疑点应裁决一致：要删都删，不要删一处留其余。
-4. 修复只许削减/重组（merge/split/demote/promote/reorder/drop/strip/deleteChar/mergeList/extractCaption），系统会机器校验"不新增任何字符、表格行不被篡改"，违规会被自动回滚。
+4. 修复只许削减/重组（merge/split/demote/promote/reorder/drop/strip/deleteChar/mergeList/extractCaption/dropCaption），系统会机器校验"不新增任何字符、表格行不被篡改"，违规会被自动回滚。
 5. 每个疑点最终以【一个】变更 op 或 dismiss 收尾；绝不对同一个块既 dismiss 又调变更 op（矛盾决策会被整体驳回重裁）。变更 op 请在 reason 参数里给一句话依据。"#;
 
 /// 同一响应同时出现 dismiss 与变更 op 时回灌给 LLM 的驳回话术。
@@ -536,11 +536,14 @@ fn to_op_call(name: &str, args: &Value) -> Result<OpCall, String> {
     }
 }
 
-/// 防震荡：禁止刚做过的逆操作。merge 产物禁 split；split 产物对禁 merge。
+/// 防震荡：禁止刚做过的逆操作。merge 产物禁 split；split 产物对禁 merge；
+/// promote 过的块禁立刻 demote；demote 过的块禁立刻 promote。
 #[derive(Default)]
 struct OscillationGuard {
     banned_split_ids: Mutex<HashSet<String>>,   // merge 产物
     banned_merge_pairs: Mutex<HashSet<String>>, // split 产物对 "idA+idB"
+    banned_demote_ids: Mutex<HashSet<String>>,  // promote 产物
+    banned_promote_ids: Mutex<HashSet<String>>, // demote 产物
 }
 
 impl OscillationGuard {
@@ -556,6 +559,12 @@ impl OscillationGuard {
                     .lock()
                     .unwrap()
                     .insert(format!("{}+{}", new_ids[0], new_ids[1]));
+            }
+            OpCall::Promote { id, .. } => {
+                self.banned_demote_ids.lock().unwrap().insert(id.clone());
+            }
+            OpCall::Demote { id } => {
+                self.banned_promote_ids.lock().unwrap().insert(id.clone());
             }
             _ => {}
         }
@@ -575,6 +584,14 @@ impl OscillationGuard {
             {
                 Some(format!(
                     "{id_a}+{id_b} 是刚 split 出来的块对，禁止立刻 merge 回去（防震荡）"
+                ))
+            }
+            OpCall::Demote { id } if self.banned_demote_ids.lock().unwrap().contains(id) => Some(
+                format!("{id} 是刚 promote 出来的标题，禁止立刻 demote 回去（防震荡）"),
+            ),
+            OpCall::Promote { id, .. } if self.banned_promote_ids.lock().unwrap().contains(id) => {
+                Some(format!(
+                    "{id} 是刚 demote 出来的正文，禁止立刻 promote 回去（防震荡）"
                 ))
             }
             _ => None,
@@ -966,9 +983,23 @@ pub async fn run_loop(
             let items = state.lock().unwrap();
             assemble_units(actionable, &items)
         };
-        // 一批最多 concurrency 个单元并行裁决（不同位置的块相互独立，这是主要提速来源）
-        let batch_size = concurrency.min((max_iterations - iterations) as usize);
-        let batch: Vec<Unit> = units.into_iter().take(batch_size).collect();
+        // 一批最多 concurrency 个互不冲突的单元并行裁决：
+        // 若某单元触碰的 item ID（自身 / 后块 / separated_caption 的标题与表格）已被同批前序单元占用，
+        // 顺延至下一轮，避免并行抢锁导致无效重试或无谓搁置。
+        let batch_limit = concurrency.min((max_iterations - iterations) as usize);
+        let mut batch: Vec<Unit> = Vec::with_capacity(batch_limit);
+        let mut claimed_ids: HashSet<String> = HashSet::new();
+        for unit in units {
+            if batch.len() >= batch_limit {
+                break;
+            }
+            let touched = unit_touched_ids(&unit);
+            if touched.iter().any(|id| claimed_ids.contains(id)) {
+                continue;
+            }
+            claimed_ids.extend(touched);
+            batch.push(unit);
+        }
         iterations += batch.len() as u64;
 
         let droppable = droppable_ids(&worklist);
@@ -1115,6 +1146,30 @@ pub async fn run_loop(
 
 static NEXT_ID_IN_EVIDENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"后块=(it_\d+)").unwrap());
+static TOUCHED_ID_IN_EVIDENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:后块|标题|表格)=(it_\d+)").unwrap());
+
+/// 收集单元可能变更的 item ID 集，用于同批并发冲突去重。
+fn unit_touched_ids(unit: &Unit) -> Vec<String> {
+    let mut ids = Vec::new();
+    let collect = |w: &WorkItem, out: &mut Vec<String>| {
+        out.push(w.item_id.clone());
+        for caps in TOUCHED_ID_IN_EVIDENCE.captures_iter(&w.evidence) {
+            if let Some(m) = caps.get(1) {
+                out.push(m.as_str().to_string());
+            }
+        }
+    };
+    match unit {
+        Unit::Single(w) => collect(w, &mut ids),
+        Unit::Group(ms) => {
+            for w in ms {
+                collect(w, &mut ids);
+            }
+        }
+    }
+    ids
+}
 
 /// split_table 的视觉裁决（唯一路径）：把 A/B 两表的 MinerU 裁剪图交给视觉模型判
 /// "是否同一张表被分页拆开"。仅输出决策，merge 仍走 apply_op_checked 保真闸。
@@ -1334,6 +1389,7 @@ async fn handle_suspect(
     // 时序竞争守卫基线：对话开始时的标题结构版本
     let outline_v0 = ctx.outline_version.load(Ordering::Relaxed);
     let mut outline_challenged = false;
+    let mut nudged_no_tool = false;
 
     for round in 0..ctx.max_rounds {
         // 倒数第二轮起强制收敛：实测大文档上 LLM 容易反复观察不裁决，烧满轮数被搁置
@@ -1348,6 +1404,22 @@ async fn handle_suspect(
         ctx.tokens.add(r.usage);
 
         let Some(calls) = r.message.tool_calls.filter(|c| !c.is_empty()) else {
+            if !nudged_no_tool && round + 1 < ctx.max_rounds {
+                nudged_no_tool = true;
+                (ctx.log)(&format!(
+                    "疑点 {} 未调用工具，轻推重试一次",
+                    suspect_key(target)
+                ));
+                messages.push(Message::Assistant {
+                    content: r.message.content.clone().or_else(|| Some(String::new())),
+                    tool_calls: None,
+                });
+                messages.push(Message::User {
+                    content: "你没有调用任何工具。请直接调用一个变更 op 或 dismiss 完成裁决，绝不要只输出纯文本。"
+                        .into(),
+                });
+                continue;
+            }
             return Ok(SuspectOutcome::Dismissed {
                 reason: "llm_no_tool_call",
                 detail: String::new(),
@@ -1591,6 +1663,7 @@ async fn handle_group(
     let mut resolved: Vec<(WorkItem, SuspectOutcome)> = Vec::new();
     let mut violation_count: u64 = 0;
     let mut stop_reason: &'static str = "max_rounds_exhausted";
+    let mut nudged_no_tool = false;
 
     for round in 0..ctx.max_rounds {
         if round + 2 == ctx.max_rounds {
@@ -1609,6 +1682,27 @@ async fn handle_group(
         ctx.tokens.add(r.usage);
 
         let Some(calls) = r.message.tool_calls.filter(|c| !c.is_empty()) else {
+            if !nudged_no_tool && round + 1 < ctx.max_rounds {
+                nudged_no_tool = true;
+                (ctx.log)(&format!(
+                    "{group_label} [{kind_label}] 未调用工具，轻推重试一次"
+                ));
+                messages.push(Message::Assistant {
+                    content: r.message.content.clone().or_else(|| Some(String::new())),
+                    tool_calls: None,
+                });
+                messages.push(Message::User {
+                    content: format!(
+                        "你没有调用任何工具。请直接对剩余成员逐一调用变更 op 或 dismiss：{}，绝不要只输出纯文本。",
+                        pending
+                            .iter()
+                            .map(|w| w.item_id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+                continue;
+            }
             stop_reason = "llm_no_tool_call";
             break; // 不再发工具调用 → 剩余成员搁置
         };

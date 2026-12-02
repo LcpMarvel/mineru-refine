@@ -39,7 +39,8 @@ use std::sync::LazyLock;
 /// 混淆层独立的 prompt 版本（与核心层 PROMPT_VERSION 分开演进，进缓存 key）。
 /// c2：table_body 进入处理范围 + 表格行列上下文 + 白名单实证扩充（扞杆/亭亨）。
 /// c3：中文形近对扩充（校较/酒源/军率）+ 全文频率投票 + observations 闭环回灌。
-pub const CONFUSION_PROMPT_VERSION: &str = "c3";
+/// c4：表格二次裁决补全表上下文 + table_body 拦截 HTML 保留字符 + 表格词法兼容未转义 `<`。
+pub const CONFUSION_PROMPT_VERSION: &str = "c4";
 
 /// 内置混淆等价类：每个字符串是一组互为 OCR 形近的字符，类内任意方向可换。
 /// rn↔m 这类多字符混淆超出一换一定点约束的能力范围，不收。
