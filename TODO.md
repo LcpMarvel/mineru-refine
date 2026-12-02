@@ -1,14 +1,14 @@
 # TODO — 残留 / 搁置 / 明确不做
 
-> 说明：截至 core 0.13.0，前期精修问题（乱码表重转写/降级、单元格 LaTeX、漏标标题子项信号、
-> 拉丁 token 频率投票、表格题注误吞标题、caption 家具、VL 贪婪解码确定性、清洗阶段进度钩子等）
+> 说明：截至 core 0.15.0，前期精修与稳定性改进（多厂商 `modelConfig`、乱码表重转写/多页无损降级、
+> 单元格 LaTeX、漏标标题子项信号与百位中文编号、拉丁 token 频率投票、表格题注误吞标题/家具、
+> VL 贪婪解码确定性、同批冲突去重、`llm_no_tool_call` 轻推重试、清洗阶段进度钩子等）
 > 均已落地，历史完成记录见 git 提交历史，本文件只保留仍待处理 / 搁置观察 / 明确不做的项。
 
 ## 待议 / 观察
 
-- **文本侧（DeepSeek）抖动**：DeepSeek 走 tool-call 路径，temperature 已 0，但偶发
-  `llm_no_tool_call` / 轮次耗尽会让某疑点这轮落、下轮不落（病灶是模型不调工具，非采样温度，
-  `top_k` 治不到）。若要稳，方向是 tool_choice=required 兜底 / 搁置项二次重试——未排期。
+- **文本侧（DeepSeek）残余抖动**：DeepSeek 走 tool-call 路径，temperature 已 0，0.15.0 已对偶发
+  `llm_no_tool_call` 补了一次轻推重试，但极端场景下的多轮观察耗尽仍可能造成跨运行轻微漂移，继续观察。
 - **mergeTable 合表 ≠ 修内容**：跨页合并只接结构，续表单元格内乱码（拆字/并格错位/空格断字）
   原样保留，归 opt-in 的 `rewriteGarbledTables` / `degradeGarbledTables`，默认配置不治。
 - **公式碎裂进多格**（JZY 判断矩阵表尾 `一-致性检验：/CI/λmax-/=8.45-8=0.0/645`）：

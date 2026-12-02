@@ -103,10 +103,10 @@ let result = refine(items, RefineOptions {
 
 ```bash
 cargo install mineru-refine --features bin
-mineru-refine-server   # 默认端口 8771,MINERU_REFINE_PORT 可改
+mineru-refine-server   # 默认 127.0.0.1:8771(MINERU_REFINE_HOST / MINERU_REFINE_PORT 可改)
 
 curl -X POST localhost:8771/refine \
-  -d '{"items":[...], "imageDir":"/abs/path/to/mineru/output"}'
+  -d '{"items":[...], "imageDir":"/abs/path/to/mineru/output", "concurrency":8}'
 curl localhost:8771/health
 ```
 
@@ -174,7 +174,7 @@ plugin**,把"解析 + 清洗"两步串成一个 skill:**原始文件(PDF/DOC/PPT
 
 | 选项 | 默认 | 语义 |
 |---|---|---|
-| `sha256` | 无 | 源文件 SHA256;提供则启用进程内缓存。缓存 key 同时包含逻辑版本、模型、prompt 版本——这些一变,旧结果自动失效,不会错误命中 |
+| `sha256` | 无 | 源文件 SHA256;提供则启用有界进程内 LRU 缓存(上限 128 篇)。缓存 key 同时包含逻辑版本、模型/视觉身份、`maxIterations`、prompt 版本及可选层开关——任一变化旧结果自动失效,不会错误命中 |
 | `maxIterations` | 自适应 | 修复循环硬上限。默认随疑点数自适应(`clamp(2N+16, 48, 512)`),到顶强停 |
 | `concurrency` | 8 | 并行裁决的疑点数;`1` = 严格串行 |
 | `imageDir` | 无 | MinerU 产物目录;提供则启用跨页拆表的视觉裁决(视觉是该类问题的唯一裁决路径) |
@@ -192,11 +192,12 @@ plugin**,把"解析 + 清洗"两步串成一个 skill:**原始文件(PDF/DOC/PPT
 | `report.iterations` | 修复循环实际轮数 |
 | `report.opCounts` | 各修复操作的执行次数 |
 | `report.dismissed` | 被裁定为误报(或被搁置)的疑点数 |
-| `report.dismissedSuspects` | `dismissed` 计数的逐条明细:每条带 `kind`(探测器类别) / `itemId` / `reason`(搁置类别:`llm_dismiss` LLM 主动判误报 / `max_rounds_exhausted` 轮数耗尽 / `vision_unavailable` split_table 无图可裁 / `llm_no_tool_call` / `llm_error` 调用重试耗尽) / `detail`(LLM 一句话理由或错误信息,可空) / `evidence`(探测器原始证据)。用于离线复盘「为什么没修」并据此调探测器/prompt;无搁置时缺省 |
+| `report.dismissedSuspects` | `dismissed` 计数的逐条明细:每条带 `kind`(探测器类别) / `itemId` / `reason`(搁置类别:`llm_dismiss` LLM 主动判误报 / `max_rounds_exhausted` 轮数耗尽 / `vision_unavailable` split_table 无图或无视觉器 / `vision_error` 视觉调用失败 / `vision_op_rejected` 视觉判决被闸门拒绝 / `llm_no_tool_call` / `llm_error` 调用重试耗尽) / `detail`(LLM 一句话理由或错误信息,可空) / `evidence`(探测器原始证据)。用于离线复盘「为什么没修」并据此调探测器/prompt;无搁置时缺省 |
 | `report.removedSpans` | 删除留痕:每段被删内容的 itemId / 原文 / 原因,逐条可审计 |
 | `report.violations` | 保真闸回滚次数(修复产物违反保真被自动撤销) |
 | `report.tokenUsage` | LLM token 消耗 |
 | `report.failOpen` | 是否触发 fail-open;`true` 时 `items` 即原始输入 |
+| `report.failOpenReason` | `failOpen=true` 时的可读触发原因(如缺少 API key、配置非法、出口闸门不过);正常完成时缺省 |
 | `report.confusionFixes` | 混淆层落地的每条替换(itemId / 字段 / 偏移 / 前后字符 / 准入来源 / LLM 依据)。仅 `fixOcrConfusion` 开启且有替换时出现 |
 | `report.confusionRejected` | 被闸门拒绝的混淆提案数(结构非法 / 密度超标 / 二次裁决否决) |
 | `report.confusionObservations` | LLM 裁决时顺带观察到的表外 OCR 质量问题,只记录、从未被应用,可作下游质量信号 |
@@ -365,9 +366,9 @@ Midhuel……),逐字符混淆修正救不动——但它的 `img_path` 截图�
 
 HTML 标签骨架在构造上不可触碰(替换只发生在单元格内层区间);每条替换进
 `report.tableRewrites`(`before` 字段即撤销凭据)与 `provenance`(origin=`garbled_table`),
-可审计、可程序化撤销。取不到图 / 视觉故障 / 超大表只搁置对应表(漏修不误修),
-层级异常只丢弃本层。顺带地,整格重转写天然覆盖 `Midhuel→Michael` 这类**词级**错误——
-它们超出混淆层的单字符契约,在视觉重审语境里是自然产物。
+可审计、可程序化撤销。取不到图 / 视觉故障 / 超大表 / 多页跨页合并表只搁置对应表(漏修不误修;
+单图重转写无法覆盖跨页合并表的全部来源页),层级异常只丢弃本层。顺带地,整格重转写天然覆盖
+`Midhuel→Michael` 这类**词级**错误——它们超出混淆层的单字符契约,在视觉重审语境里是自然产物。
 
 `rewriteGarbledTables` 进缓存 key(含重转写 prompt 版本),开关不同的调用绝不互相污染缓存。
 
@@ -378,8 +379,9 @@ HTML 标签骨架在构造上不可触碰(替换只发生在单元格内层区�
 截图完全清晰。显式传 `degradeGarbledTables: true` 启用纯机械兜底(不依赖 LLM/VL,
 可独立于重转写层开启):跑在重转写层之后,**仍判废**(词典覆盖率塌方)且有 `img_path`
 的表整项降级为 `image`——题注/脚注改挂 `image_caption`/`image_footnote`,`table_body`
-删除并留痕(`removedSpans`,reason 含覆盖率),full.md 里呈现为图片引用。
-两层都开 = 先救、救不回再降;救回(覆盖率过阈值)的表自然跳过。同样进缓存 key。
+删除并留痕(`removedSpans`,reason 含覆盖率),full.md 里呈现为图片引用。若该表由 `mergeTable`
+跨页合并而来,仅当全部来源页均具非空 `img_path` 时才降级并无损拆回多张独立 `image`(避免静默丢页)。
+两层都开 = 先救、救不回再降;救回(覆盖率过阈值)的表自然跳过。同样进缓存 key(含 `DEGRADE_VERSION`)。
 
 ## 工作原理
 
@@ -475,7 +477,8 @@ HTML 标签骨架在构造上不可触碰(替换只发生在单元格内层区�
 - **硬上限**:`maxIterations` 到顶强停;单疑点轮数耗尽 → 强制搁置(计入 dismissed)。
   默认上限随初始疑点数自适应——修复会解锁新疑点(实测总工作量约为初始数的 1.6 倍),
   固定常数对大文档必然截断。
-- **防震荡**:合并产物禁止立刻拆分,拆分产物对禁止立刻合并回去。
+- **防震荡**:合并产物禁止立刻拆分,拆分产物对禁止立刻合并回去,同一块刚 `promote`/`demote` 后禁止立刻逆转。
+- **同批冲突去重与无工具轻推**:触碰重叠 item ID 的疑点顺延至下一批串行裁决,避免并行抢锁冲突;LLM 仅回纯文本未调工具时轻推重试一次,再失败才记 `llm_no_tool_call`。
 - **矛盾决策守卫**:同一条回复同时调 dismiss 和变更操作 → 整体驳回,把矛盾点回灌给
   LLM 强制重裁(实测 LLM 会把「应 drop」的分析写进 dismiss 理由又并行调 drop)。
   每个变更操作都带一句话依据进审计日志。
@@ -487,17 +490,22 @@ HTML 标签骨架在构造上不可触碰(替换只发生在单元格内层区�
 
 ## LLM 接入与环境变量
 
-LLM 全部走裸 HTTP(`reqwest`),零 SDK 依赖。
+默认环境变量路径(DeepSeek / Qwen-VL)走共享连接池的裸 HTTP(`reqwest`);`modelConfig` 多厂商路径
+经 [`genai`](https://github.com/jeremychone/rust-genai) crate 适配,并与前者共用同一全局 `reqwest` 连接池。
 
 | 变量 | 必需 | 用途 |
 |---|---|---|
-| `DEEPSEEK_APIKEY` | 是 | 文本裁决主力。也接受 `RAGENT_DEEPSEEK_APIKEY`。缺失时 refine 直接 fail-open |
+| `DEEPSEEK_APIKEY` | 疑点数 > 0 或开混淆层时必需 | 文本裁决主力。也接受 `RAGENT_DEEPSEEK_APIKEY`。需文本裁决却缺失时触发 fail-open |
 | `DEEPSEEK_BASE_URL` | 否 | 默认 `https://api.deepseek.com`;可指向私有化部署的 OpenAI 兼容端点 |
 | `DEEPSEEK_MODEL` | 否 | 默认 `deepseek-v4-pro`;换模型时进程内缓存自动按模型名隔离 |
 | `QWEN_APIKEY` | 视觉裁决需要 | 跨页拆表的 Qwen-VL 裁决;缺失则该类疑点搁置 |
 | `QWEN_BASE_URL` | 否 | 默认 DashScope OpenAI 兼容端点 |
-| `QWEN_VISION_MODEL` | 否 | 默认 `qwen-vl-max` |
+| `QWEN_VISION_MODEL` | 否 | 默认 `qwen-vl-max`(启用视觉时自动进入缓存 key) |
+| `MINERU_REFINE_HOST` | 否 | HTTP server 绑定地址,默认 `127.0.0.1`(需跨机访问请显式设 `0.0.0.0`) |
 | `MINERU_REFINE_PORT` | 否 | HTTP server 端口,默认 8771 |
+| `MINERU_REFINE_ALLOWED_IMAGE_ROOT` | 否 | 可选 HTTP server 安全白名单根目录:限制 `imageDir` 必须落在该目录之内 |
+| `MINERU_REFINE_MAX_BODY_MB` | 否 | HTTP server 单次请求体上限(MiB),默认 `64`(范围 `1..=1024`) |
+| `MINERU_REFINE_HTTP_TIMEOUT_SECS` | 否 | 单次 LLM HTTP 请求超时(秒),默认 `120`(范围 `1..=3600`) |
 
 **完全私有化部署**:文本与视觉两条链路的端点、模型名都可覆盖,文档不出内网。用 vLLM /
 SGLang 等 OpenAI 兼容框架自建服务,把 `DEEPSEEK_BASE_URL` / `QWEN_BASE_URL` 指过去即可。
@@ -512,13 +520,14 @@ CLI 与 HTTP server 启动时自动加载当前目录的 `.env`;作为库调用�
 
 - **DeepSeek 文本裁决**:`temperature: 0` + 关闭 thinking(可复现、省 reasoning token);
   `tool_choice: "required"` 强制每轮必选一个操作,天然禁止输出正文;tool-call 参数先过
-  JSON 修复再解析,兜偶发坏 JSON。system prompt 与文档 outline 放消息前缀且每轮不变,
-  命中 DeepSeek input cache(命中价约为未命中的 1/120)。
-- **Qwen-VL 视觉裁决**:图走 base64 data URL,`temperature: 0`,回复按结构化 JSON 解析。
-- **容错**:网络错误 / 429 / 5xx 自动重试;单疑点故障只搁置自身不毁全局
-  (整轮零成功才 fail-open)。
-- **性能**:疑点默认 8 路并行裁决;常见疑点的上下文(±2 邻居、跨页整页)预载进首条消息,
-  省去额外的观察轮次。
+  JSON 修复再解析,兜偶发坏 JSON。system prompt 作为稳定消息前缀每轮不变,命中 DeepSeek
+  input cache(命中价约为未命中的 1/120;文档 `outline` 在兄弟组预载,单疑点按需调用)。
+- **Qwen-VL 视觉裁决**:图按魔数识别 MIME 后走 base64 data URL,`top_k: 1` 贪婪解码钉死
+  跨运行确定性,回复按结构化 JSON 解析。
+- **容错**:网络错误 / 408 / 429 / 5xx 带 `Retry-After` 与抖动退避自动重试;单疑点故障只
+  搁置自身不毁全局(文本 LLM 全程零成功才 fail-open)。
+- **性能**:疑点默认 8 路并行裁决(同批冲突去重);常见疑点的上下文(±2 邻居、跨页整页)
+  预载进首条消息,省去额外的观察轮次。
 
 ### 成本参考
 
@@ -539,8 +548,8 @@ token,可忽略。无疑点的文档零 LLM 调用,花费为零。
 
 ```bash
 cargo install mineru-refine --features bin
-cat content_list.json | mineru-refine > refined.json
-# stdin 也可以是包对象:{ "items": [...], "sha256"?, "maxIterations"?, "imageDir"? }
+cat content_list.json | mineru-refine [--concurrency 8] > refined.json
+# stdin 也可以是包对象:{ "items": [...], "sha256"?, "maxIterations"?, "concurrency"?, "imageDir"?, "modelConfig"? }
 ```
 
 ## 开发
@@ -584,10 +593,12 @@ crates/mineru-refine/            # Rust core
   src/ops.rs                     #   12 个削减/重组操作 + 保真闸 + 回滚
   src/extrachar.rs               #   赘字/衍字白名单(deleteChar 的准入)
   src/invariant.rs               #   保真 / table_body / 几何校验
+  src/html_table.rs              #   共享 HTML 表格词法/正则件与通用文本辅助函数
   src/confusion.rs               #   混淆修正层(opt-in,fixOcrConfusion)
   src/garbled.rs                 #   乱码表重转写层 + 降级兜底(opt-in)
   src/agent_loop.rs              #   确定性外层循环 + LLM tool-use + 守卫
-  src/llm.rs                     #   裸 reqwest:DeepSeek + Qwen-VL(trait 注入,测试 mock)
+  src/llm.rs                     #   共享连接池 reqwest:DeepSeek + Qwen-VL + ImageDirLoader(trait 注入)
+  src/genai_llm.rs               #   多厂商 genai 适配器(modelConfig: reasoning / vision)
   src/markdown.rs                #   清洗后 items → full.md 确定性重渲染
   src/refine.rs                  #   入口:fail-open + 缓存 + 出口闸门
   src/bin/{cli,server}.rs        #   stdin/stdout 与 HTTP transport
@@ -603,8 +614,9 @@ plugin/                          # Claude Code plugin(端到端 skill:文件进�
 
 ## 边界(有意不做的)
 
-- **不加字**:OCR 纠错、补图注等内容生成一概不做——纯削减让保真完全可证。
-  返回值预留了 `provenance` 通道(逐字登记 AI 新增字符),供未来扩展。
+- **不做自由内容生成**:补图注、改写润色等开放式生成一概不做——默认纯削减让保真完全可证。
+  `provenance` 通道默认恒为空,显式开启 `fixOcrConfusion`(`ocr_confusion`)或
+  `rewriteGarbledTables`(`garbled_table`)时逐条登记所有替换,可审计可程序化撤销。
 - **不修表格列对齐**:合并表格时不补空单元格、不重排单元格(见修复操作集说明)。
 - 不感知任何下游业务模型;不替代 MinerU 的解析,只做其输出的后处理。
 

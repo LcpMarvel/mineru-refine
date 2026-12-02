@@ -112,10 +112,10 @@ let result = refine(items, RefineOptions {
 
 ```bash
 cargo install mineru-refine --features bin
-mineru-refine-server   # default port 8771, override with MINERU_REFINE_PORT
+mineru-refine-server   # default 127.0.0.1:8771 (MINERU_REFINE_HOST / MINERU_REFINE_PORT)
 
 curl -X POST localhost:8771/refine \
-  -d '{"items":[...], "imageDir":"/abs/path/to/mineru/output"}'
+  -d '{"items":[...], "imageDir":"/abs/path/to/mineru/output", "concurrency":8}'
 curl localhost:8771/health
 ```
 
@@ -194,7 +194,7 @@ identical:
 
 | Option | Default | Semantics |
 |---|---|---|
-| `sha256` | none | Source-file SHA256; enables the in-process cache. The cache key also includes the logic version, model, and prompt version — change any of those and stale results are invalidated automatically, never wrongly hit |
+| `sha256` | none | Source-file SHA256; enables the bounded in-process LRU cache (up to 128 entries). The cache key also includes the logic version, model/vision identity, `maxIterations`, prompt versions, and opt-in layer flags — change any of those and stale results are invalidated automatically, never wrongly hit |
 | `maxIterations` | adaptive | Hard cap on the fix loop. Defaults to adaptive with suspect count (`clamp(2N+16, 48, 512)`), force-stops at the cap |
 | `concurrency` | 8 | Number of suspects judged in parallel; `1` = strictly serial |
 | `imageDir` | none | MinerU output directory; providing it enables vision judging for cross-page split tables (vision is the only judging path for that class of problem) |
@@ -212,11 +212,12 @@ Return value `{ items, report, provenance }`:
 | `report.iterations` | Actual number of fix-loop rounds |
 | `report.opCounts` | Execution count for each fix operation |
 | `report.dismissed` | Number of suspects ruled false positives (or deferred) |
-| `report.dismissedSuspects` | Per-item detail of the `dismissed` count: each entry has `kind` (detector category) / `itemId` / `reason` (defer category: `llm_dismiss` LLM actively judged false positive / `max_rounds_exhausted` rounds exhausted / `vision_unavailable` split_table had no image to judge / `llm_no_tool_call` / `llm_error` call retries exhausted) / `detail` (one-line LLM reason or error message, may be empty) / `evidence` (raw detector evidence). Used for offline review of "why it wasn't fixed" and tuning the detector/prompt accordingly; omitted when there are none |
+| `report.dismissedSuspects` | Per-item detail of the `dismissed` count: each entry has `kind` (detector category) / `itemId` / `reason` (defer category: `llm_dismiss` LLM actively judged false positive / `max_rounds_exhausted` rounds exhausted / `vision_unavailable` split_table had no image/loader / `vision_error` vision call failed / `vision_op_rejected` vision verdict rejected by gate / `llm_no_tool_call` / `llm_error` call retries exhausted) / `detail` (one-line LLM reason or error message, may be empty) / `evidence` (raw detector evidence). Used for offline review of "why it wasn't fixed" and tuning the detector/prompt accordingly; omitted when there are none |
 | `report.removedSpans` | Removal record: for each removed span, itemId / original text / reason, auditable line by line |
 | `report.violations` | Number of fidelity-gate rollbacks (fix output violated fidelity and was auto-reverted) |
 | `report.tokenUsage` | LLM token consumption |
 | `report.failOpen` | Whether fail-open was triggered; when `true`, `items` is the original input |
+| `report.failOpenReason` | Human-readable trigger reason when `failOpen` is `true` (e.g. missing API key, invalid config, exit gate failure); omitted when `failOpen` is `false` |
 | `report.confusionFixes` | Each replacement the confusion layer applied (itemId / field / offset / before & after chars / allowlist source / LLM basis). Present only when `fixOcrConfusion` is on and there were replacements |
 | `report.confusionRejected` | Number of confusion proposals rejected by the gates (structurally invalid / density over the limit / vetoed by second-pass judging) |
 | `report.confusionObservations` | Out-of-table OCR-quality issues the LLM noticed while judging; recorded only, never applied, usable as a downstream quality signal |
@@ -427,8 +428,8 @@ gates:
 The HTML tag skeleton is by construction untouchable (replacement happens only in the cell-inner
 range); each replacement enters `report.tableRewrites` (the `before` field is the undo
 credential) and `provenance` (origin=`garbled_table`), auditable and programmatically reversible.
-No image / vision failure / oversized table just defers the corresponding table (miss rather than
-mis-fix), and a layer-level exception discards only this layer. Incidentally, whole-cell
+No image / vision failure / oversized table / multi-page merged table just defers the corresponding table (miss rather than
+mis-fix; single-image re-transcription cannot see all pages of a cross-page merged table), and a layer-level exception discards only this layer. Incidentally, whole-cell
 re-transcription naturally covers **word-level** errors like `Midhuel→Michael` — they exceed the
 confusion layer's single-character contract but are a natural product in the vision-review context.
 
@@ -445,9 +446,11 @@ purely mechanical fallback (no LLM/VL, can be turned on independently of the re-
 layer): running after the re-transcription layer, tables **still judged junk** (dictionary
 coverage collapse) that have an `img_path` are demoted whole to `image` — caption/footnote move
 to `image_caption`/`image_footnote`, `table_body` is removed and recorded (`removedSpans`, reason
-including coverage), and it renders as an image reference in full.md. Both layers on = rescue
-first, demote what can't be rescued; tables that are rescued (coverage passes the threshold) are
-naturally skipped. It also goes into the cache key.
+including coverage), and it renders as an image reference in full.md. For cross-page merged garbled
+tables, demotion expands the table back into one `image` item per source page (only when every
+merged page has a non-empty `img_path`; otherwise skipped to avoid silently dropping pages). Both
+layers on = rescue first, demote what can't be rescued; tables that are rescued (coverage passes the
+threshold) are naturally skipped. It also goes into the cache key (including `DEGRADE_VERSION`).
 
 ## How it works
 
@@ -565,8 +568,11 @@ missing a merge. Key points:
   defer (counted in dismissed). The default cap is adaptive with the initial suspect count — fixes
   unlock new suspects (total workload measured at ~1.6× the initial count), and a fixed constant would
   necessarily truncate large documents.
-- **Anti-oscillation**: a merge output may not be split immediately, and a split output pair may not be
-  merged back immediately.
+- **Anti-oscillation**: a merge output may not be split immediately, a split output pair may not be
+  merged back immediately, and a `promote`/`demote` may not be immediately reversed on the same item.
+- **Conflict-aware batching & no-tool nudge**: suspects touching overlapping item IDs are serialized
+  across batches to prevent parallel race conflicts; if an LLM replies with plain text and no tool
+  call, it is nudged once before shelving as `llm_no_tool_call`.
 - **Contradiction guard**: a single reply that calls both dismiss and a change operation → rejected
   wholesale, feeding the contradiction back to the LLM for a forced re-judgment (in practice the LLM
   writes the "should drop" analysis into the dismiss reason while calling drop in parallel). Every
@@ -580,17 +586,24 @@ missing a merge. Key points:
 
 ## LLM integration and environment variables
 
-All LLM calls go over bare HTTP (`reqwest`), with zero SDK dependency.
+The default env-driven path (DeepSeek / Qwen-VL) calls OpenAI-compatible HTTP endpoints directly via
+a shared pooled `reqwest` client; `modelConfig` routes multi-vendor providers through the
+[`genai`](https://github.com/jeremychone/rust-genai) crate sharing the same `reqwest` connection
+pool.
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `DEEPSEEK_APIKEY` | Yes | The main text-judging engine. Also accepts `RAGENT_DEEPSEEK_APIKEY`. If missing, refine goes straight to fail-open |
+| `DEEPSEEK_APIKEY` | Yes (when suspects > 0 or confusion layer on) | The main text-judging engine. Also accepts `RAGENT_DEEPSEEK_APIKEY`. If missing when text judging is needed, refine fails open |
 | `DEEPSEEK_BASE_URL` | No | Defaults to `https://api.deepseek.com`; can point at a private OpenAI-compatible endpoint |
 | `DEEPSEEK_MODEL` | No | Defaults to `deepseek-v4-pro`; the in-process cache is isolated by model name automatically when you switch |
 | `QWEN_APIKEY` | For vision judging | Qwen-VL judging of cross-page split tables; if missing, those suspects are deferred |
 | `QWEN_BASE_URL` | No | Defaults to the DashScope OpenAI-compatible endpoint |
-| `QWEN_VISION_MODEL` | No | Defaults to `qwen-vl-max` |
-| `MINERU_REFINE_PORT` | No | HTTP server port, defaults to 8771 |
+| `QWEN_VISION_MODEL` | No | Defaults to `qwen-vl-max` (enters the cache key when vision is enabled) |
+| `MINERU_REFINE_HOST` | No | HTTP server bind host, defaults to `127.0.0.1` (set `0.0.0.0` explicitly for remote access) |
+| `MINERU_REFINE_PORT` | No | HTTP server port, defaults to `8771` |
+| `MINERU_REFINE_ALLOWED_IMAGE_ROOT` | No | Optional HTTP server allowlist root: restricts `imageDir` to directories inside this root |
+| `MINERU_REFINE_MAX_BODY_MB` | No | HTTP server max JSON body size in MiB, defaults to `64` (range `1..=1024`) |
+| `MINERU_REFINE_HTTP_TIMEOUT_SECS` | No | Per-request LLM HTTP timeout in seconds, defaults to `120` (range `1..=3600`) |
 
 **Fully private deployment**: the endpoints and model names of both the text and vision chains can be
 overridden, so documents never leave the intranet. Stand up a service with an OpenAI-compatible
@@ -609,15 +622,17 @@ Implementation notes (affecting cost and reproducibility):
 - **DeepSeek text judging**: `temperature: 0` + thinking disabled (reproducible, saves reasoning
   tokens); `tool_choice: "required"` forces one operation per round, naturally forbidding body output;
   tool-call arguments go through JSON repair before parsing, backstopping the occasional bad JSON. The
-  system prompt and document outline are placed as a message prefix and unchanged per round, hitting
-  the DeepSeek input cache (hit price ~1/120 of miss).
-- **Qwen-VL vision judging**: images go as base64 data URLs, `temperature: 0`, and the reply is parsed
-  as structured JSON.
-- **Fault tolerance**: network errors / 429 / 5xx auto-retry; a single suspect's failure only defers
-  itself without destroying the whole (fail-open only when a whole round has zero successes).
-- **Performance**: suspects are judged 8-way parallel by default; the context of common suspects
-  (±2 neighbors, the full cross-page pages) is preloaded into the first message, saving extra
-  observation rounds.
+  system prompt is placed as a stable message prefix unchanged per round, hitting the DeepSeek input
+  cache (hit price ~1/120 of miss; document `outline` is preloaded for sibling groups and fetched on
+  demand otherwise).
+- **Qwen-VL vision judging**: images go as base64 data URLs with magic-byte MIME detection, `top_k: 1`
+  greedy decoding for deterministic verdicts, and the reply is parsed as structured JSON.
+- **Fault tolerance**: network errors / 408 / 429 / 5xx auto-retry with `Retry-After` and jittered
+  backoff; a single suspect's failure only defers itself without destroying the whole (fail-open only
+  when text LLM calls have zero successes).
+- **Performance**: suspects are judged 8-way parallel by default (with conflict-aware batching); the
+  context of common suspects (±2 neighbors, the full cross-page pages) is preloaded into the first
+  message, saving extra observation rounds.
 
 ### Cost reference
 
@@ -639,8 +654,8 @@ document with no suspects makes zero LLM calls, at zero cost.
 
 ```bash
 cargo install mineru-refine --features bin
-cat content_list.json | mineru-refine > refined.json
-# stdin can also be a wrapper object: { "items": [...], "sha256"?, "maxIterations"?, "imageDir"? }
+cat content_list.json | mineru-refine [--concurrency 8] > refined.json
+# stdin can also be a wrapper object: { "items": [...], "sha256"?, "maxIterations"?, "concurrency"?, "imageDir"?, "modelConfig"? }
 ```
 
 ## Development
@@ -686,10 +701,12 @@ crates/mineru-refine/            # Rust core
   src/ops.rs                     #   12 reduction/reorganization operations + fidelity gate + rollback
   src/extrachar.rs               #   spurious-character allowlist (the gate for deleteChar)
   src/invariant.rs               #   fidelity / table_body / geometry checks
+  src/html_table.rs              #   shared HTML table lexer/regexes and text helpers
   src/confusion.rs               #   confusion-fix layer (opt-in, fixOcrConfusion)
   src/garbled.rs                 #   garbled-table re-transcription layer + fallback demotion (opt-in)
   src/agent_loop.rs              #   deterministic outer loop + LLM tool-use + guards
-  src/llm.rs                     #   bare reqwest: DeepSeek + Qwen-VL (trait injection, test mocks)
+  src/llm.rs                     #   pooled reqwest: DeepSeek + Qwen-VL + ImageDirLoader (trait injection)
+  src/genai_llm.rs               #   multi-vendor genai adapter for modelConfig (reasoning / vision)
   src/markdown.rs                #   cleaned items → full.md deterministic re-render
   src/refine.rs                  #   entry: fail-open + cache + exit gate
   src/bin/{cli,server}.rs        #   stdin/stdout and HTTP transport
@@ -705,9 +722,10 @@ plugin/                          # Claude Code plugin (end-to-end skill: file in
 
 ## Scope (deliberately out of scope)
 
-- **No character addition**: content generation like OCR correction or caption completion is never
-  done — pure reduction makes fidelity fully provable. The return value reserves a `provenance` channel
-  (registering AI-added characters per character) for future extensions.
+- **No free-form character generation**: open-ended content generation like caption completion or
+  rephrasing is never done — default pure reduction makes fidelity fully provable. The `provenance`
+  channel stays empty by default and records every replacement made by the opt-in `fixOcrConfusion`
+  (`ocr_confusion`) and `rewriteGarbledTables` (`garbled_table`) layers for auditing and reversal.
 - **No table column-alignment fixing**: when merging tables, no empty cells are padded and no cells are
   rearranged (see the fix operation set notes).
 - Aware of no downstream business model; does not replace MinerU's parsing, only post-processes its output.
