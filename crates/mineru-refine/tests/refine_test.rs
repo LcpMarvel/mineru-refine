@@ -801,6 +801,24 @@ fn cache_key_isolates_vision_and_max_iterations() {
         cache_key_for_opts("doc-sha", &max10),
         cache_key_for_opts("doc-sha", &max20)
     );
+
+    // 有效并发度隔离：None 与 Some(DEFAULT_CONCURRENCY) 同 key，Some(1) 不同 key
+    let conc1 = RefineOptions {
+        concurrency: Some(1),
+        ..Default::default()
+    };
+    let conc_default = RefineOptions {
+        concurrency: Some(mineru_refine::agent_loop::DEFAULT_CONCURRENCY),
+        ..Default::default()
+    };
+    assert_eq!(
+        cache_key_for_opts("doc-sha", &base),
+        cache_key_for_opts("doc-sha", &conc_default)
+    );
+    assert_ne!(
+        cache_key_for_opts("doc-sha", &base),
+        cache_key_for_opts("doc-sha", &conc1)
+    );
 }
 
 #[tokio::test]

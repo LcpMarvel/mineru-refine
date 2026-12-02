@@ -592,4 +592,115 @@ mod degrade {
         assert_eq!(missing_page.len(), 1);
         assert_eq!(missing_page[0].item.item_type(), "table");
     }
+
+    #[test]
+    fn merged_garbled_table_degrade_restores_intervening_page_furniture_order() {
+        use mineru_refine::ops::{ApplyContext, ApplyResult, apply_op_checked};
+        use mineru_refine::types::OpCall;
+        use std::collections::HashSet;
+
+        // 真实跨页序列：p0 表 → p0 页脚 → p1 页眉 → p1 表 → p1 页脚 → p2 页眉 → p2 表 → p2 尾页脚
+        let docs = items_of(json!([
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>代格</td><td>目择值</td><td>比校方式</td><td>数据来酒</td></tr><tr><td>数更来潭</td><td>楼心</td><td>道术率</td><td>系计数据</td></tr></table>",
+                "table_caption": ["表3 跨页含家具乱码表"],
+                "img_path": "images/p0.jpg",
+                "page_idx": 0,
+                "bbox": [10, 500, 900, 900],
+            },
+            { "type": "footer", "text": "第1页页脚", "page_idx": 0, "bbox": [10, 950, 900, 980] },
+            { "type": "header", "text": "第2页页眉", "page_idx": 1, "bbox": [10, 10, 900, 40] },
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>合格军</td><td>数更来潭</td><td>楼心</td><td>目择值</td></tr><tr><td>比校方式</td><td>数据来酒</td><td>道术率</td><td>代格</td></tr></table>",
+                "img_path": "images/p1.jpg",
+                "page_idx": 1,
+                "bbox": [10, 50, 900, 880],
+            },
+            { "type": "footer", "text": "第2页页脚", "page_idx": 1, "bbox": [10, 950, 900, 980] },
+            { "type": "header", "text": "第3页页眉", "page_idx": 2, "bbox": [10, 10, 900, 40] },
+            {
+                "type": "table",
+                "table_body": "<table><tr><td>代格</td><td>目择值</td><td>道术率</td><td>合格军</td></tr></table>",
+                "table_footnote": ["注：完"],
+                "img_path": "images/p2.jpg",
+                "page_idx": 2,
+                "bbox": [10, 50, 900, 300],
+            },
+            { "type": "footer", "text": "第3页尾页脚", "page_idx": 2, "bbox": [10, 950, 900, 980] },
+        ]));
+        let (ref_items, next_id) = assign_ids(&docs);
+        let valid_pages: HashSet<i64> = [0, 1, 2].into_iter().collect();
+        let ctx = ApplyContext {
+            next_id: &next_id,
+            droppable_ids: None,
+            droppable_caption_ids: None,
+            valid_pages: &valid_pages,
+        };
+
+        // 连续合并三页表：mergeTable 把页间家具挪到合并表之后
+        let ApplyResult::Ok {
+            items: merged_12, ..
+        } = apply_op_checked(
+            &ref_items,
+            &OpCall::MergeTable {
+                id_a: ref_items[0].id.clone(),
+                id_b: ref_items[3].id.clone(),
+            },
+            &ctx,
+        )
+        else {
+            panic!("首次 mergeTable 应成功");
+        };
+        let t3_id = merged_12
+            .iter()
+            .find(|r| r.item.img_path() == Some("images/p2.jpg"))
+            .unwrap()
+            .id
+            .clone();
+        let ApplyResult::Ok {
+            items: mut merged_123,
+            ..
+        } = apply_op_checked(
+            &merged_12,
+            &OpCall::MergeTable {
+                id_a: merged_12[0].id.clone(),
+                id_b: t3_id,
+            },
+            &ctx,
+        )
+        else {
+            panic!("二次 mergeTable 应成功");
+        };
+
+        let log: Logger = Arc::new(|_| {});
+        let deg = degrade_garbled_tables(&mut merged_123, &log);
+        assert_eq!(deg.degraded, 1);
+
+        // 降级后必须恢复原始页序：img p0 → footer p0 → header p1 → img p1 → footer p1 → header p2 → img p2 → footer p2
+        let summary: Vec<(&str, Option<i64>, &str)> = merged_123
+            .iter()
+            .map(|r| {
+                (
+                    r.item.item_type(),
+                    r.item.page_idx(),
+                    r.item.img_path().or_else(|| r.item.text()).unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("image", Some(0), "images/p0.jpg"),
+                ("footer", Some(0), "第1页页脚"),
+                ("header", Some(1), "第2页页眉"),
+                ("image", Some(1), "images/p1.jpg"),
+                ("footer", Some(1), "第2页页脚"),
+                ("header", Some(2), "第3页页眉"),
+                ("image", Some(2), "images/p2.jpg"),
+                ("footer", Some(2), "第3页尾页脚"),
+            ]
+        );
+    }
 }

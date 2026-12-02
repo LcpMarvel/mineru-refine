@@ -194,6 +194,10 @@ pub fn cache_key_for_opts(sha256: &str, opts: &RefineOptions) -> String {
     if let Some(max_iter) = opts.max_iterations {
         key = format!("{key}:maxiter-{max_iter}");
     }
+    let eff_conc = opts.concurrency.unwrap_or(DEFAULT_CONCURRENCY).max(1);
+    if eff_conc != DEFAULT_CONCURRENCY {
+        key = format!("{key}:conc-{eff_conc}");
+    }
     if opts.fix_ocr_confusion {
         let mut pairs = opts.extra_confusion_pairs.clone();
         pairs.sort();

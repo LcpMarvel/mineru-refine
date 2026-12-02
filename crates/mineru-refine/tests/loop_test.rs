@@ -858,3 +858,43 @@ async fn huge_concurrency_and_max_iterations_do_not_overallocate() {
     .unwrap();
     assert_eq!(r.dismissed, 1);
 }
+
+#[tokio::test]
+async fn nudge_retry_failure_preserves_prior_success_and_shelves_without_fail_open() {
+    // 唯一文本疑点：首轮成功回复（无 tool_calls），次轮轻推遇到网络错误。
+    // 由于首轮文本 LLM 已正常响应，不得退化为整篇 fail-open，应仅搁置本疑点为 llm_error。
+    let input = items_of(json!([
+        { "type": "text", "text": "这是一段很长的正文段落被错误地标成了标题级别而且没有编号特征应该触发伪标题探测。", "text_level": 1, "page_idx": 0, "bbox": bbox(0) },
+    ]));
+    let (ref_items, next_id) = assign_ids(&input);
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_c = calls.clone();
+    let chat = FnChat::new(move |_: &[Message], _: &Value| {
+        if calls_c.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(ChatResult {
+                message: mineru_refine::llm::AssistantMessage {
+                    content: Some("纯文本回复，没调工具".into()),
+                    tool_calls: None,
+                },
+                finish_reason: "stop".into(),
+                usage: Default::default(),
+            })
+        } else {
+            Err(LlmError("nudge transient timeout".into()))
+        }
+    });
+    let r = run_loop(
+        ref_items,
+        next_id,
+        opts(Arc::new(chat), 1, DEFAULT_MAX_ROUNDS),
+    )
+    .await
+    .expect("首轮已成功响应，轻推故障不得上抛触发 fail-open");
+    assert_eq!(r.dismissed, 1);
+    assert_eq!(r.dismissed_suspects[0].reason, "llm_error");
+    assert!(
+        r.dismissed_suspects[0]
+            .detail
+            .contains("nudge transient timeout")
+    );
+}

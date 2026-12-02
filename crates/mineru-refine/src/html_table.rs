@@ -70,26 +70,42 @@ pub(crate) enum HtmlToken {
 }
 
 /// 判断 `chars[open] == '<'` 是否真正开启一个 HTML 标签并返回闭合 `>` 的字符下标。
-/// 要求 `<` 后紧跟 ASCII 字母、`/` + ASCII 字母、或 `!`，且在遇到下一个 `<` 前存在 `>`；
-/// 这样 `<td>误差 < 5%</td>`、`<td>a<5 且 b>3</td>`、`<td>x<y</td>` 里的未转义 `<`
-/// 都按普通文本保留，不会吞掉后续内容或错过 `</td>`。
+/// 要求 `<` 后紧跟 ASCII 字母、`/` + ASCII 字母、或 `!`：
+/// - 注释 `<!-- ... -->` 扫描至配对 `-->`；
+/// - 常规标签跟踪双引号/单引号属性值（兼容 `<td title="p < 0.05">`、`<td title="a > b">`），
+///   引号外遇到 `<` 则判为未闭合小于号（保留 `<td>误差 < 5%</td>`、`<td>x<y</td>` 等正文内容）。
 pub(crate) fn find_html_tag_end(chars: &[char], open: usize) -> Option<usize> {
     if chars.get(open) != Some(&'<') {
         return None;
     }
     let next = *chars.get(open + 1)?;
+    if next == '!' && chars[open..].starts_with(&['<', '!', '-', '-']) {
+        for j in (open + 4)..chars.len().saturating_sub(2) {
+            if chars[j] == '-' && chars[j + 1] == '-' && chars[j + 2] == '>' {
+                return Some(j + 2);
+            }
+        }
+        return None;
+    }
     let valid_start = next.is_ascii_alphabetic()
         || (next == '/' && chars.get(open + 2).is_some_and(char::is_ascii_alphabetic))
         || next == '!';
     if !valid_start {
         return None;
     }
+    let mut quote: Option<char> = None;
     for (j, &c) in chars.iter().enumerate().skip(open + 2) {
-        if c == '>' {
-            return Some(j);
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
         }
-        if c == '<' {
-            return None;
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '>' => return Some(j),
+            '<' => return None,
+            _ => {}
         }
     }
     None
@@ -206,5 +222,25 @@ mod tests {
                 "`</td>` 必须被正常识别: {sample}"
             );
         }
+    }
+
+    #[test]
+    fn scan_html_tokens_respects_quoted_attributes_and_comments() {
+        let html = r#"<table><tr><td title="p < 0.05" data-expr='a > b'>显著</td><!-- don't break --><td>对照</td></tr></table>"#;
+        let chars: Vec<char> = html.chars().collect();
+        let tokens = scan_html_tokens(&chars);
+        let td_opens = tokens
+            .iter()
+            .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
+            .count();
+        assert_eq!(td_opens, 2, "带引号 `<`/`>` 属性的 `<td>` 必须正常识别");
+        let texts: Vec<String> = tokens
+            .iter()
+            .filter_map(|t| match t {
+                HtmlToken::Text { start, end } => Some(chars[*start..*end].iter().collect()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["显著", "对照"]);
     }
 }

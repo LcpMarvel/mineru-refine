@@ -612,7 +612,7 @@ async fn exec_with_retry_raw(
     let mut attempt = 1;
     loop {
         if attempt > 1 {
-            crate::llm::retry_backoff(attempt).await;
+            crate::llm::retry_backoff(attempt, None).await;
         }
         match client
             .exec_chat(model.clone(), req.clone(), Some(opts))
@@ -874,9 +874,10 @@ async fn exec_openai_direct_raw(
 ) -> Result<Value, DirectCallError> {
     let url_has_userinfo = parsed_url_has_userinfo(url);
     let mut attempt = 1;
+    let mut next_retry_after: Option<std::time::Duration> = None;
     loop {
         if attempt > 1 {
-            crate::llm::retry_backoff(attempt).await;
+            crate::llm::retry_backoff(attempt, next_retry_after.take()).await;
         }
         let mut rb = http.post(url.clone()).json(payload);
         // 防御性确保只发送一种 Authorization 方案：URL 含 userinfo 时由 reqwest 负责 Basic 头，绝不追加 Bearer。
@@ -899,6 +900,7 @@ async fn exec_openai_direct_raw(
         let status = resp.status();
         if !status.is_success() {
             if attempt < crate::llm::MAX_ATTEMPTS && crate::llm::retryable_status(status.as_u16()) {
+                next_retry_after = crate::llm::parse_retry_after(resp.headers());
                 attempt += 1;
                 continue;
             }

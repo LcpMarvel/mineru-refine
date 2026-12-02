@@ -83,6 +83,9 @@ pub struct MergedTableSource {
     pub img_path: String,
     pub page_idx: Option<i64>,
     pub bbox: Option<Value>,
+    /// 跨页合并前夹在本来源页与前一来源页之间的页面家具 ID（按原文档序），
+    /// 降级拆回多图时用于把家具还原回各自原本的页间位置，保持 content_list 页序。
+    pub preceding_furniture_ids: Vec<String>,
 }
 
 /// 内部表示：item + 稳定 ID。ID 与 merged_sources 在出口前剥除，绝不进输出 schema。

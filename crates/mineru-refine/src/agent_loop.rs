@@ -1391,6 +1391,9 @@ async fn handle_suspect(
     let outline_v0 = ctx.outline_version.load(Ordering::Relaxed);
     let mut outline_challenged = false;
     let mut nudged_no_tool = false;
+    // 只要本对话中已有至少一次 LLM 正常回复，后续轮次（如无工具轻推或二次观察后）
+    // 的瞬态故障只搁置本疑点为 llm_error，不得把整场对话退化成 Err 导致误触发 fail-open。
+    let mut ever_responded = false;
 
     for round in 0..ctx.max_rounds {
         // 倒数第二轮起强制收敛：实测大文档上 LLM 容易反复观察不裁决，烧满轮数被搁置
@@ -1400,8 +1403,24 @@ async fn handle_suspect(
                     .into(),
             });
         }
-        // LLM 异常直接上抛，由 refine() 的 fail-open 兜（原样返回输入）
-        let r = ctx.chat.chat(&messages, tools()).await?;
+        let r = match ctx.chat.chat(&messages, tools()).await {
+            Ok(r) => {
+                ever_responded = true;
+                r
+            }
+            Err(e) if ever_responded => {
+                (ctx.log)(&format!(
+                    "疑点 {} 后续轮次 LLM 调用失败，保留此前有效会话并搁置本疑点: {e}",
+                    suspect_key(target)
+                ));
+                return Ok(SuspectOutcome::Dismissed {
+                    reason: "llm_error",
+                    detail: e.0,
+                    violations: violation_count,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         ctx.tokens.add(r.usage);
 
         let Some(calls) = r.message.tool_calls.filter(|c| !c.is_empty()) else {
@@ -1664,7 +1683,9 @@ async fn handle_group(
     let mut resolved: Vec<(WorkItem, SuspectOutcome)> = Vec::new();
     let mut violation_count: u64 = 0;
     let mut stop_reason: &'static str = "max_rounds_exhausted";
+    let mut stop_detail = String::new();
     let mut nudged_no_tool = false;
+    let mut ever_responded = false;
 
     for round in 0..ctx.max_rounds {
         if round + 2 == ctx.max_rounds {
@@ -1679,7 +1700,22 @@ async fn handle_group(
                 ),
             });
         }
-        let r = ctx.chat.chat(&messages, tools()).await?;
+        let r = match ctx.chat.chat(&messages, tools()).await {
+            Ok(r) => {
+                ever_responded = true;
+                r
+            }
+            Err(e) if ever_responded => {
+                (ctx.log)(&format!(
+                    "{group_label} [{kind_label}] 后续轮次 LLM 调用失败，保留已裁决成员并搁置剩余 {} 个成员: {e}",
+                    pending.len()
+                ));
+                stop_reason = "llm_error";
+                stop_detail = e.0;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         ctx.tokens.add(r.usage);
 
         let Some(calls) = r.message.tool_calls.filter(|c| !c.is_empty()) else {
@@ -1856,7 +1892,7 @@ async fn handle_group(
             w,
             SuspectOutcome::Dismissed {
                 reason: stop_reason,
-                detail: String::new(),
+                detail: stop_detail.clone(),
                 violations: std::mem::take(&mut violation_count),
             },
         ));

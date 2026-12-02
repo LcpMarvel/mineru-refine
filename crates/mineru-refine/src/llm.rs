@@ -346,9 +346,9 @@ async fn backoff(attempt: u32, retry_after: Option<Duration>) {
     tokio::time::sleep(delay).await;
 }
 
-/// 瞬态重试补偿：genai 适配器（genai_llm.rs）复用同一退避节奏。
-pub(crate) async fn retry_backoff(attempt: u32) {
-    backoff(attempt, None).await;
+/// 瞬态重试补偿：genai 适配器（genai_llm.rs）复用同一退避节奏（含可选 Retry-After）。
+pub(crate) async fn retry_backoff(attempt: u32, retry_after: Option<Duration>) {
+    backoff(attempt, retry_after).await;
 }
 
 /// 归一化 OpenAI 兼容 `base_url` 并拼接 `chat/completions`（兼容带/不带尾斜杠与 query 参数）。

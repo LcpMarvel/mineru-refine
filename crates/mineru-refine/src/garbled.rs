@@ -26,10 +26,10 @@
 use crate::agent_loop::Logger;
 use crate::html_table::{HtmlToken, is_hanzi, scan_html_tokens};
 use crate::llm::{LoadImage, VisionClient};
-use crate::types::{RefItem, RemovedSpan, TableCellRewrite, TokenUsage};
+use crate::types::{RefItem, RemovedSpan, TableCellRewrite, TokenUsage, is_page_furniture};
 use futures::StreamExt;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -593,13 +593,17 @@ pub struct DegradeOutcome {
 
 /// 仍判废（词典覆盖率 < 阈值）且有 img_path 的表，整项降级为 image。
 /// 跨页合并表（`merged_sources.len() > 1`）仅在所有来源页都有非空 `img_path` 时才降级，
-/// 并按来源页展开为多张独立 `image` 项，避免静默丢失后续页截图。
+/// 并按来源页展开为多张独立 `image` 项，同时把合并时挪到表后的页间家具还原回各自原位置。
 pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> DegradeOutcome {
     let mut outcome = DegradeOutcome::default();
-    let old_items = std::mem::take(items);
+    let mut old_items: Vec<Option<RefItem>> = std::mem::take(items).into_iter().map(Some).collect();
     let mut out_items: Vec<RefItem> = Vec::with_capacity(old_items.len());
 
-    for mut r in old_items {
+    let mut i = 0usize;
+    while i < old_items.len() {
+        let mut r = old_items[i].take().expect("索引仅消费一次");
+        i += 1;
+
         let Some(body) = r.item.table_body() else {
             out_items.push(r);
             continue;
@@ -620,6 +624,30 @@ pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> Degrade
                 continue;
             }
 
+            // 回收紧跟在合并表之后的连续页间家具中属于本次合并跨越的那部分，按原始页序插回各图之间。
+            let claimed_ids: HashSet<&str> = r
+                .merged_sources
+                .iter()
+                .flat_map(|s| s.preceding_furniture_ids.iter().map(String::as_str))
+                .collect();
+            let mut claimed_furniture: HashMap<String, RefItem> = HashMap::new();
+            let mut trailing_unclaimed: Vec<RefItem> = Vec::new();
+            if !claimed_ids.is_empty() {
+                while i < old_items.len()
+                    && old_items[i]
+                        .as_ref()
+                        .is_some_and(|next| is_page_furniture(next.item.item_type()))
+                {
+                    let furn = old_items[i].take().expect("已判 is_some");
+                    i += 1;
+                    if claimed_ids.contains(furn.id.as_str()) {
+                        claimed_furniture.insert(furn.id.clone(), furn);
+                    } else {
+                        trailing_unclaimed.push(furn);
+                    }
+                }
+            }
+
             let caption = r.item.0.get("table_caption").cloned();
             let footnote = r.item.0.get("table_footnote").cloned();
             let mut template = r.item.clone();
@@ -632,6 +660,11 @@ pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> Degrade
 
             let total = r.merged_sources.len();
             for (idx, src) in r.merged_sources.iter().enumerate() {
+                for fid in &src.preceding_furniture_ids {
+                    if let Some(furn) = claimed_furniture.remove(fid) {
+                        out_items.push(furn);
+                    }
+                }
                 let mut img_item = template.clone();
                 img_item.set("img_path", json!(src.img_path));
                 if let Some(page_idx) = src.page_idx {
@@ -661,6 +694,7 @@ pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> Degrade
                     merged_sources: Vec::new(),
                 });
             }
+            out_items.extend(trailing_unclaimed);
 
             outcome.removed_spans.push(RemovedSpan {
                 item_id: r.id.clone(),

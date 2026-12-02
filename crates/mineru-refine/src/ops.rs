@@ -111,6 +111,7 @@ fn table_sources_of(r: &RefItem) -> Vec<MergedTableSource> {
             img_path: r.item.img_path().unwrap_or("").to_string(),
             page_idx: r.item.page_idx(),
             bbox: r.item.0.get("bbox").cloned(),
+            preceding_furniture_ids: Vec::new(),
         }]
     }
 }
@@ -221,7 +222,22 @@ fn op_merge_table(items: &[RefItem], next_id: &IdGen, id_a: &str, id_b: &str) ->
     }
     union_bbox(&mut merged, a, b);
     let mut merged_sources = table_sources_of(&items[ia]);
-    merged_sources.extend(table_sources_of(&items[ib]));
+    let mut sources_b = table_sources_of(&items[ib]);
+    let already_claimed: HashSet<&str> = merged_sources
+        .iter()
+        .flat_map(|s| s.preceding_furniture_ids.iter().map(String::as_str))
+        .collect();
+    let bridged: Vec<String> = between
+        .iter()
+        .filter(|r| !already_claimed.contains(r.id.as_str()))
+        .map(|r| r.id.clone())
+        .collect();
+    if let Some(first_b) = sources_b.first_mut() {
+        let mut pref = bridged;
+        pref.extend(std::mem::take(&mut first_b.preceding_furniture_ids));
+        first_b.preceding_furniture_ids = pref;
+    }
+    merged_sources.extend(sources_b);
     Ok(OpOutcome {
         items: splice_merged(items, ia, ib, merged, merged_sources, between, next_id),
         removed_spans,
