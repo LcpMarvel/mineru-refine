@@ -598,6 +598,22 @@ pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> Degrade
     let mut outcome = DegradeOutcome::default();
     let mut old_items: Vec<Option<RefItem>> = std::mem::take(items).into_iter().map(Some).collect();
     let mut out_items: Vec<RefItem> = Vec::with_capacity(old_items.len());
+    // 预建页间家具 ID → 槽位索引（仅存在跨页合并表时构建），避免被前置 drop 掉的家具触发全表回扫退化为 O(N²)。
+    let has_merged_tables = old_items
+        .iter()
+        .any(|slot| slot.as_ref().is_some_and(|r| r.merged_sources.len() > 1));
+    let furniture_slots: HashMap<String, usize> = if has_merged_tables {
+        old_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let r = slot.as_ref()?;
+                is_page_furniture(r.item.item_type()).then(|| (r.id.clone(), idx))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     let mut i = 0usize;
     while i < old_items.len() {
@@ -627,25 +643,17 @@ pub fn degrade_garbled_tables(items: &mut Vec<RefItem>, log: &Logger) -> Degrade
                 continue;
             }
 
-            // 按已记录的家具 ID 从后续项中回收被合并挪到表后的页间家具（即便期间被 extractCaption(after) 插入了标题块也能正确找回），
+            // 按预建的家具 ID → 槽位索引 O(1) 回收被合并挪到表后的页间家具
+            // （即便期间被 extractCaption(after) 插入标题块、或部分家具已被上游删除也不会全表回扫），
             // 还原回各来源页图之间的原始位置。
-            let claimed_ids: HashSet<&str> = r
-                .merged_sources
-                .iter()
-                .flat_map(|s| s.preceding_furniture_ids.iter().map(String::as_str))
-                .collect();
             let mut claimed_furniture: HashMap<String, RefItem> = HashMap::new();
-            if !claimed_ids.is_empty() {
-                for slot in &mut old_items[i..] {
-                    if let Some(item_ref) = slot.as_ref()
-                        && is_page_furniture(item_ref.item.item_type())
-                        && claimed_ids.contains(item_ref.id.as_str())
+            for src in &r.merged_sources {
+                for fid in &src.preceding_furniture_ids {
+                    if let Some(&slot_idx) = furniture_slots.get(fid.as_str())
+                        && slot_idx >= i
+                        && let Some(furn) = old_items[slot_idx].take()
                     {
-                        let furn = slot.take().expect("已判 is_some");
                         claimed_furniture.insert(furn.id.clone(), furn);
-                        if claimed_furniture.len() == claimed_ids.len() {
-                            break;
-                        }
                     }
                 }
             }

@@ -261,6 +261,25 @@ fn is_valid_closing_attr(attr: &[char]) -> bool {
     true
 }
 
+fn is_deferrable_open_bare_attr(attr: &[char]) -> bool {
+    is_valid_closing_attr(attr) && attr.iter().any(|c| c.is_alphanumeric())
+}
+
+fn encode_attr_memo_mode(
+    is_closing: bool,
+    is_table_tag: bool,
+    has_attr_value: bool,
+    has_suspect_bare_attr: bool,
+) -> u8 {
+    let validity_state = if has_attr_value {
+        0u8
+    } else if has_suspect_bare_attr {
+        2u8
+    } else {
+        1u8
+    };
+    (u8::from(is_closing) << 3) | (u8::from(is_table_tag) << 2) | validity_state
+}
 /// HTML5 表格单元格与行组作用域追踪器（供 `garbled`、`confusion` 与自定义标签配对统一复用）。
 /// 严格遵循 HTML5 "in cell" 规则：
 /// - `</caption>`、`</colgroup>` 在单元格内属于越界闭合，一律忽略；
@@ -455,8 +474,11 @@ fn find_html_tag_end_inner(
     let mut tag_has_hyphen = false;
     let mut tag_has_custom_only = false;
     let mut is_table_tag = false;
-    let mut attr_mode: u8 = u8::from(is_closing) << 1;
     let mut has_attr_value = false;
+    // 起始标签上出现非标准但可延迟判定的裸属性（如 `<td 隐藏 title="Use <td> here">`）时不提前打断，
+    // 待扫完整个属性列表后再按 `!has_suspect_bare_attr || has_attr_value` 决定是否放行：
+    // 含显式 `attr=val` 的真实 HTML 标签完整保留，无赋值的 OCR 比较式（`t<tr 且 t>0`、`x<y 且 y>0`）仍拒绝。
+    let mut has_suspect_bare_attr = false;
     // 仅当本次扫描曾在引号属性值内跨过后续 `<` 候选时，后续候选才可能重新踏入本次访问过的 AttrName 起点
     let mut crossed_lt_in_quote = false;
     for (j, &c) in chars.iter().enumerate().skip(name_start) {
@@ -485,7 +507,6 @@ fn find_html_tag_end_inner(
                 if is_html_whitespace(c) {
                     // 按 HTML5 词法，起始标签与闭合标签统一进入 AttrSpace（消费并忽略闭合标签残留属性如 `</td 隐藏 title="<td>">`）
                     is_table_tag = is_table_structure_tag(&chars[name_start..j]);
-                    attr_mode = (u8::from(is_closing) << 1) | u8::from(is_table_tag);
                     state = TagState::AttrSpace;
                     continue;
                 }
@@ -494,7 +515,11 @@ fn find_html_tag_end_inner(
             }
             TagState::ClosingSpace => {
                 if c == '>' {
-                    return Some((j, !is_closing, has_attr_value));
+                    return (!has_suspect_bare_attr || has_attr_value).then_some((
+                        j,
+                        !is_closing,
+                        has_attr_value,
+                    ));
                 }
                 if is_html_whitespace(c) {
                     continue;
@@ -503,7 +528,11 @@ fn find_html_tag_end_inner(
             }
             TagState::AttrSpace => {
                 if c == '>' {
-                    return Some((j, false, has_attr_value));
+                    return (!has_suspect_bare_attr || has_attr_value).then_some((
+                        j,
+                        false,
+                        has_attr_value,
+                    ));
                 }
                 if is_html_whitespace(c) {
                     continue;
@@ -513,11 +542,17 @@ fn find_html_tag_end_inner(
                     continue;
                 }
                 if is_html_attr_name_char(c) {
-                    if hint.failed_attr_start.contains(&(j, attr_mode)) {
+                    let mode = encode_attr_memo_mode(
+                        is_closing,
+                        is_table_tag,
+                        has_attr_value,
+                        has_suspect_bare_attr,
+                    );
+                    if hint.failed_attr_start.contains(&(j, mode)) {
                         return None;
                     }
                     if crossed_lt_in_quote {
-                        visited_attr_starts.push((j, attr_mode));
+                        visited_attr_starts.push((j, mode));
                     }
                     state = TagState::AttrName(j);
                     continue;
@@ -538,23 +573,29 @@ fn find_html_tag_end_inner(
                     state = TagState::BeforeAttrValue(empty_ok);
                     continue;
                 }
-                let bare_ok = if is_closing {
-                    is_valid_closing_attr(attr)
-                } else {
-                    is_valid_bare_attr(attr)
-                };
-                if c == '>' {
-                    return bare_ok.then_some((j, false, has_attr_value));
-                }
-                if c == '/' {
-                    if !bare_ok {
-                        return None;
-                    }
-                    state = TagState::ClosingSpace;
-                    continue;
-                }
                 if is_html_whitespace(c) {
                     state = TagState::AfterAttrName(attr_start, j);
+                    continue;
+                }
+                if c == '>' || c == '/' {
+                    if is_closing {
+                        if !is_valid_closing_attr(attr) {
+                            return None;
+                        }
+                    } else if !is_valid_bare_attr(attr) {
+                        if !is_deferrable_open_bare_attr(attr) {
+                            return None;
+                        }
+                        has_suspect_bare_attr = true;
+                    }
+                    if c == '>' {
+                        return (!has_suspect_bare_attr || has_attr_value).then_some((
+                            j,
+                            false,
+                            has_attr_value,
+                        ));
+                    }
+                    state = TagState::ClosingSpace;
                     continue;
                 }
                 return None;
@@ -573,27 +614,39 @@ fn find_html_tag_end_inner(
                 if is_html_whitespace(c) {
                     continue;
                 }
-                let bare_ok = if is_closing {
-                    is_valid_closing_attr(attr)
-                } else {
-                    is_valid_bare_attr(attr)
-                };
-                if !bare_ok {
-                    return None;
+                if is_closing {
+                    if !is_valid_closing_attr(attr) {
+                        return None;
+                    }
+                } else if !is_valid_bare_attr(attr) {
+                    if !is_deferrable_open_bare_attr(attr) {
+                        return None;
+                    }
+                    has_suspect_bare_attr = true;
                 }
                 if c == '>' {
-                    return Some((j, false, has_attr_value));
+                    return (!has_suspect_bare_attr || has_attr_value).then_some((
+                        j,
+                        false,
+                        has_attr_value,
+                    ));
                 }
                 if c == '/' {
                     state = TagState::ClosingSpace;
                     continue;
                 }
                 if is_html_attr_name_char(c) {
-                    if hint.failed_attr_start.contains(&(j, attr_mode)) {
+                    let mode = encode_attr_memo_mode(
+                        is_closing,
+                        is_table_tag,
+                        has_attr_value,
+                        has_suspect_bare_attr,
+                    );
+                    if hint.failed_attr_start.contains(&(j, mode)) {
                         return None;
                     }
                     if crossed_lt_in_quote {
-                        visited_attr_starts.push((j, attr_mode));
+                        visited_attr_starts.push((j, mode));
                     }
                     state = TagState::AttrName(j);
                     continue;
@@ -1146,6 +1199,7 @@ mod tests {
         let extra = "<table><caption>Heading<td --label=O'Reilly>隐式退出标题</td>\
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
+            <td 隐藏 title=\"Use <td> here\">裸属性加引号属性</td>\
             <td>A</td 隐藏 title=\"<td>\"><td>B</td -label title=\"<td>\">\
             <td>R</td data-range-1..5 title=\"<td>\"><td>S</td ±>\
             <td>Use </td data-…>, </td data-…=>, </td data-..>, </td ...> and </td ···> literally</td>\
@@ -1168,11 +1222,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 16,
-            "应恰有 16 个 td（残留属性闭合含 `data-range-1..5`/`±` 与无引号字面引号均不得丢格或拆出新格）"
+            ex_td_opens, 17,
+            "应恰有 17 个 td（含 `<td 隐藏 title=\"Use <td> here\">`、残留属性闭合与无引号字面引号均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 15,
+            ex_td_closes, 16,
             "闭合标签占位符 `</td data-…>` / `</td data-…=>` / `</td ...>` 不得误判为 /td（其中 1 格省略闭合）"
         );
         assert!(
@@ -1195,6 +1249,7 @@ mod tests {
                 "隐式退出标题",
                 "完整属性文本",
                 "波斯数据属性",
+                "裸属性加引号属性",
                 "A",
                 "B",
                 "R",
