@@ -239,6 +239,23 @@ impl VisionClient for UnavailableVision {
     }
 }
 
+/// 0 疑点且未开启混淆层时的占位 ChatClient：loop 与混淆层都不会触达它，
+/// 避免干净文档/空文档在未配置 DEEPSEEK_APIKEY 时误触发 fail-open。
+struct UnreachableChat;
+
+#[async_trait::async_trait]
+impl ChatClient for UnreachableChat {
+    async fn chat(
+        &self,
+        _: &[crate::llm::Message],
+        _: &serde_json::Value,
+    ) -> Result<crate::llm::ChatResult, LlmError> {
+        Err(LlmError(
+            "内部错误：0 疑点路径意外触发了文本 LLM 调用".into(),
+        ))
+    }
+}
+
 pub async fn refine(items: Vec<MineruItem>, opts: RefineOptions) -> RefineResult {
     let log: Logger = opts.log.clone().unwrap_or_else(default_logger);
 
@@ -255,6 +272,7 @@ pub async fn refine(items: Vec<MineruItem>, opts: RefineOptions) -> RefineResult
             provenance: vec![],
             report: RefineReport {
                 fail_open: true,
+                fail_open_reason: Some(why.to_string()),
                 ..RefineReport::default()
             },
         }
@@ -358,16 +376,23 @@ async fn refine_inner(
         .count();
     let ref_before = ref_items.clone();
 
-    let chat: Arc<dyn ChatClient> = match &opts.chat {
-        Some(c) => c.clone(),
-        None => match opts
-            .model_config
-            .as_ref()
-            .and_then(|m| m.reasoning.as_ref())
-        {
-            Some(rc) => crate::genai_llm::GenaiChat::new(rc).map_err(|e| e.to_string())?,
-            None => DeepSeekClient::from_env().map_err(|e| e.to_string())?,
-        },
+    let needs_chat = input_suspects > 0 || opts.fix_ocr_confusion;
+    let chat: Arc<dyn ChatClient> = if needs_chat {
+        match &opts.chat {
+            Some(c) => c.clone(),
+            None => match opts
+                .model_config
+                .as_ref()
+                .and_then(|m| m.reasoning.as_ref())
+            {
+                Some(rc) => crate::genai_llm::GenaiChat::new(rc).map_err(|e| e.to_string())?,
+                None => DeepSeekClient::from_env().map_err(|e| e.to_string())?,
+            },
+        }
+    } else {
+        opts.chat
+            .clone()
+            .unwrap_or_else(|| Arc::new(UnreachableChat))
     };
     let vision: Option<Arc<dyn VisionClient>> = match &opts.vision {
         Some(v) => Some(v.clone()),
@@ -505,6 +530,7 @@ async fn refine_inner(
             violations: loop_result.violations,
             token_usage,
             fail_open: false,
+            fail_open_reason: None,
             confusion_fixes: confusion.fixes,
             confusion_rejected: confusion.rejected,
             confusion_observations: confusion.observations,

@@ -338,7 +338,8 @@ pub struct DismissedSuspect {
     pub kind: String,
     pub item_id: String,
     /// 搁置类别：llm_dismiss（LLM 主动判误报）/ max_rounds_exhausted（轮数耗尽）/
-    /// vision_unavailable（split_table 无图可裁）/ llm_no_tool_call（LLM 未给工具调用）/
+    /// vision_unavailable（split_table 无图/无视觉客户端）/ vision_error（视觉接口调用失败）/
+    /// vision_op_rejected（视觉判 merge 但 op 被拒）/ llm_no_tool_call（LLM 未给工具调用）/
     /// llm_error（LLM 调用重试耗尽）
     pub reason: String,
     /// 自由文本依据：llm_dismiss 时是 LLM 给的一句话理由，llm_error 时是错误信息；
@@ -374,6 +375,10 @@ pub struct RefineReport {
     pub violations: u64,
     pub token_usage: TokenUsage,
     pub fail_open: bool,
+    /// fail_open=true 时的可读触发原因（如缺少 API key、出口闸门不过、配置非法等）；
+    /// 正常完成（fail_open=false）时恒为 None 并省略序列化，与旧版输出逐字节兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_open_reason: Option<String>,
     // 混淆层（fix_ocr_confusion）产物。关 flag 时恒缺省，序列化输出与旧版逐字节兼容。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confusion_fixes: Vec<ConfusionFix>,

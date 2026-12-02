@@ -791,6 +791,7 @@ fn apply_op_call(
             Ok(SuspectOutcome::Applied {
                 op_name: name.to_string(),
                 removed_spans,
+                violations: std::mem::take(violation_count),
             })
         }
         ApplyResult::Rejected { reason, kind } => {
@@ -861,6 +862,7 @@ enum SuspectOutcome {
     Applied {
         op_name: String,
         removed_spans: Vec<RemovedSpan>,
+        violations: u64,
     },
     Dismissed {
         reason: &'static str,
@@ -910,8 +912,8 @@ pub async fn run_loop(
     let mut removed_spans: Vec<RemovedSpan> = Vec::new();
     let mut violations: u64 = 0;
     let mut iterations: u64 = 0;
-    // 至少一次成功 → 后续单点 LLM 故障只搁置疑点；全程零成功 → 上抛触发 fail-open
-    let mut llm_successes: u64 = 0;
+    // 至少一次文本 LLM 成功响应 → 后续单点 LLM 故障只搁置疑点；全程零成功 → 上抛触发 fail-open
+    let mut chat_successes: u64 = 0;
     let has_vision = ctx.load_image.is_some();
     let mut warned_visionless = false;
 
@@ -1016,14 +1018,20 @@ pub async fn run_loop(
                     llm_errors.push(e);
                 }
                 Ok(outcome) => {
-                    llm_successes += 1;
+                    // split_table 走独立视觉通道（不经过文本 ChatClient），
+                    // 其成功或失败都不得充抵文本 LLM 的可用性判定。
+                    if target.kind != SuspectKind::SplitTable {
+                        chat_successes += 1;
+                    }
                     match outcome {
                         SuspectOutcome::Applied {
                             op_name,
                             removed_spans: spans,
+                            violations: v,
                         } => {
                             *op_counts.entry(op_name).or_insert(0) += 1;
                             removed_spans.extend(spans);
+                            violations += v;
                         }
                         SuspectOutcome::Dismissed {
                             reason,
@@ -1049,14 +1057,33 @@ pub async fn run_loop(
                 }
             }
         }
-        // LLM 整体不可用（全程一次都没成功过）→ 上抛，由 refine() fail-open（原样返回输入）
-        if !llm_errors.is_empty() && llm_successes == 0 {
+        // 文本 LLM 整体不可用（全程一次都没成功过）→ 上抛，由 refine() fail-open（原样返回输入）
+        if !llm_errors.is_empty() && chat_successes == 0 {
             return Err(llm_errors.into_iter().next().unwrap());
         }
     }
 
     if iterations >= max_iterations {
         log(&format!("到达 maxIterations={max_iterations}，守卫强停"));
+        if let Some(sink) = &progress {
+            let remaining = {
+                let items = state.lock().unwrap();
+                detect(&items)
+                    .iter()
+                    .filter(|w| {
+                        w.has_op
+                            && !dismissed_keys.contains(&suspect_key(w))
+                            && !skipped_without_vision(w, has_vision)
+                    })
+                    .count()
+            };
+            sink(Progress {
+                iterations,
+                max_iterations,
+                worklist_remaining: remaining,
+                input_suspects,
+            });
+        }
     }
 
     let items = Arc::try_unwrap(state)
@@ -1080,47 +1107,64 @@ pub async fn run_loop(
 static NEXT_ID_IN_EVIDENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"后块=(it_\d+)").unwrap());
 
-/// split_table 的视觉裁决（唯一路径）：把 A/B 两表的 MinerU 裁剪图交给 Qwen-VL 判
+/// split_table 的视觉裁决（唯一路径）：把 A/B 两表的 MinerU 裁剪图交给视觉模型判
 /// "是否同一张表被分页拆开"。仅输出决策，merge 仍走 apply_op_checked 保真闸。
-/// 返回 None = 此路不通（无图/无 key/判决 op 被闸门拒）→ 调用方搁置该疑点，
+/// 此路不通（无图/视觉异常/判决 op 被拒）时返回对应 reason 与 detail 搁置该疑点，
 /// 不回退文本：纯文本（首末行摘要）不足以核对表格行的真实归属，错合比漏合更糟。
 async fn try_vision_verdict(
     target: &WorkItem,
     state: &Arc<Mutex<Vec<RefItem>>>,
     worklist: &[WorkItem],
     ctx: &SuspectCtx,
-) -> Option<SuspectOutcome> {
-    if target.kind != SuspectKind::SplitTable {
-        return None;
+) -> SuspectOutcome {
+    fn unavailable(detail: impl Into<String>) -> SuspectOutcome {
+        SuspectOutcome::Dismissed {
+            reason: "vision_unavailable",
+            detail: detail.into(),
+            violations: 0,
+        }
     }
-    let load_image = ctx.load_image.as_ref()?;
-    let vision = ctx.vision.as_ref()?;
+    let Some(load_image) = ctx.load_image.as_ref() else {
+        return unavailable("未提供图片访问器");
+    };
+    let Some(vision) = ctx.vision.as_ref() else {
+        return unavailable("未配置视觉客户端");
+    };
     let id_a = target.item_id.clone();
-    let id_b = NEXT_ID_IN_EVIDENCE
-        .captures(&target.evidence)?
-        .get(1)?
-        .as_str()
-        .to_string();
+    let Some(id_b) = NEXT_ID_IN_EVIDENCE
+        .captures(&target.evidence)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+    else {
+        return unavailable("split_table 证据缺少后块 ID");
+    };
 
     let (path_a, path_b) = {
         let items = state.lock().unwrap();
-        let ia = index_of_id(&items, &id_a)?;
-        let ib = index_of_id(&items, &id_b)?; // 块已被并行对话吃掉 → 搁置
-        let pa = items[ia].item.img_path()?.to_string();
-        let pb = items[ib].item.img_path()?.to_string();
+        let (Some(ia), Some(ib)) = (index_of_id(&items, &id_a), index_of_id(&items, &id_b)) else {
+            return unavailable("目标表格块已不存在（可能已被并行操作消费）");
+        };
+        let pa = items[ia].item.img_path().unwrap_or("").to_string();
+        let pb = items[ib].item.img_path().unwrap_or("").to_string();
         if pa.is_empty() || pb.is_empty() {
-            return None;
+            return unavailable("表格缺少 img_path 截图路径");
         }
         (pa, pb)
     };
 
     let (img_a, img_b) = futures::join!(load_image.load(&path_a), load_image.load(&path_b));
-    let (img_a, img_b) = (img_a?, img_b?);
+    let (Some(img_a), Some(img_b)) = (img_a, img_b) else {
+        return unavailable(format!("读取表格截图失败（{path_a} / {path_b}）"));
+    };
     let v = match vision.judge_split_table(&img_a, &img_b).await {
         Ok(v) => v,
         Err(e) => {
             (ctx.log)(&format!("视觉裁决失败（{e}），搁置"));
-            return None;
+            return SuspectOutcome::Dismissed {
+                reason: "vision_error",
+                detail: e.0,
+                violations: 0,
+            };
         }
     };
     ctx.tokens.add(v.usage);
@@ -1130,11 +1174,11 @@ async fn try_vision_verdict(
             "视觉 dismiss [split_table] {id_a}+{id_b}: {}",
             v.reason
         ));
-        return Some(SuspectOutcome::Dismissed {
+        return SuspectOutcome::Dismissed {
             reason: "llm_dismiss",
             detail: v.reason.clone(),
             violations: 0,
-        });
+        };
     }
 
     let call = OpCall::MergeTable {
@@ -1161,14 +1205,23 @@ async fn try_vision_verdict(
         } => {
             *items = new_items;
             (ctx.log)(&format!("视觉 mergeTable {id_a}+{id_b}: {}", v.reason));
-            Some(SuspectOutcome::Applied {
+            SuspectOutcome::Applied {
                 op_name: "mergeTable".into(),
                 removed_spans,
-            })
+                violations: 0,
+            }
         }
-        ApplyResult::Rejected { reason, .. } => {
+        ApplyResult::Rejected { reason, kind } => {
             (ctx.log)(&format!("视觉判 merge 但 op 被拒（{reason}），搁置"));
-            None
+            SuspectOutcome::Dismissed {
+                reason: "vision_op_rejected",
+                detail: reason,
+                violations: if kind == RejectKind::FidelityViolation {
+                    1
+                } else {
+                    0
+                },
+            }
         }
     }
 }
@@ -1220,12 +1273,7 @@ async fn handle_suspect(
 ) -> Result<SuspectOutcome, LlmError> {
     // split_table 仅视觉裁决，此路不通就搁置——绝不落到文本路径
     if target.kind == SuspectKind::SplitTable {
-        let vision_outcome = try_vision_verdict(target, state, worklist, ctx).await;
-        return Ok(vision_outcome.unwrap_or(SuspectOutcome::Dismissed {
-            reason: "vision_unavailable",
-            detail: String::new(),
-            violations: 0,
-        }));
+        return Ok(try_vision_verdict(target, state, worklist, ctx).await);
     }
 
     // 上下文前置：把裁决最可能需要的观察结果直接放进首条消息，省掉 1-2 轮观察往返。
@@ -1532,6 +1580,7 @@ async fn handle_group(
     let mut pending: Vec<WorkItem> = members.to_vec();
     let mut resolved: Vec<(WorkItem, SuspectOutcome)> = Vec::new();
     let mut violation_count: u64 = 0;
+    let mut stop_reason: &'static str = "max_rounds_exhausted";
 
     for round in 0..ctx.max_rounds {
         if round + 2 == ctx.max_rounds {
@@ -1550,6 +1599,7 @@ async fn handle_group(
         ctx.tokens.add(r.usage);
 
         let Some(calls) = r.message.tool_calls.filter(|c| !c.is_empty()) else {
+            stop_reason = "llm_no_tool_call";
             break; // 不再发工具调用 → 剩余成员搁置
         };
         messages.push(Message::Assistant {
@@ -1682,6 +1732,16 @@ async fn handle_group(
         }
 
         if pending.is_empty() {
+            if violation_count > 0
+                && let Some((_, last_out)) = resolved.last_mut()
+            {
+                match last_out {
+                    SuspectOutcome::Applied { violations, .. }
+                    | SuspectOutcome::Dismissed { violations, .. } => {
+                        *violations += std::mem::take(&mut violation_count);
+                    }
+                }
+            }
             return Ok(resolved);
         }
     }
@@ -1690,7 +1750,7 @@ async fn handle_group(
         resolved.push((
             w,
             SuspectOutcome::Dismissed {
-                reason: "max_rounds_exhausted",
+                reason: stop_reason,
                 detail: String::new(),
                 violations: std::mem::take(&mut violation_count),
             },

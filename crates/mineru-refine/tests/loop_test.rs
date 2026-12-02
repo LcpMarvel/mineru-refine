@@ -617,3 +617,74 @@ async fn same_text_page_artifacts_jointly_adjudicated() {
         "缺同文组日志: {logs:?}"
     );
 }
+
+#[tokio::test]
+async fn group_empty_tool_calls_records_llm_no_tool_call_reason() {
+    let input = items_of(json!([
+        { "type": "text", "text": "问题导向：", "page_idx": 0, "bbox": bbox(0) },
+        { "type": "text", "text": "正文甲。", "page_idx": 0, "bbox": bbox(40) },
+        { "type": "text", "text": "问题导向：", "page_idx": 1, "bbox": bbox(0) },
+        { "type": "text", "text": "正文乙。", "page_idx": 1, "bbox": bbox(40) },
+        { "type": "text", "text": "问题导向：", "page_idx": 2, "bbox": bbox(0) },
+        { "type": "text", "text": "正文丙。", "page_idx": 2, "bbox": bbox(40) },
+    ]));
+    let (ref_items, next_id) = assign_ids(&input);
+    let chat = FnChat::new(|_: &[Message], _: &Value| {
+        Ok(ChatResult {
+            message: mineru_refine::llm::AssistantMessage {
+                content: Some("我直接用自然语言回复，不调用工具".into()),
+                tool_calls: None,
+            },
+            finish_reason: "stop".into(),
+            usage: Default::default(),
+        })
+    });
+    let r = run_loop(
+        ref_items,
+        next_id,
+        opts(Arc::new(chat), DEFAULT_CONCURRENCY, DEFAULT_MAX_ROUNDS),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.dismissed, 3);
+    assert!(
+        r.dismissed_suspects
+            .iter()
+            .all(|d| d.reason == "llm_no_tool_call"),
+        "空 tool_calls 应记 llm_no_tool_call: {:?}",
+        r.dismissed_suspects
+    );
+}
+
+#[tokio::test]
+async fn progress_emits_final_frame_when_hitting_max_iterations() {
+    let (ref_items, next_id) = assign_ids(&golden_input());
+    let chat = FnChat::new(move |messages: &[Message], _: &Value| {
+        let (_, id, _) = parse_suspect(common::first_user_content(messages))?;
+        Ok(call("dismiss", json!({ "id": id, "reason": "测试" })))
+    });
+    let events: Arc<Mutex<Vec<Progress>>> = Arc::new(Mutex::new(vec![]));
+    let ev = events.clone();
+    let r = run_loop(
+        ref_items,
+        next_id,
+        LoopOptions {
+            max_iterations: 2,
+            max_rounds_per_suspect: DEFAULT_MAX_ROUNDS,
+            concurrency: 1,
+            chat: Arc::new(chat),
+            load_image: None,
+            vision: None,
+            log: silent_log(),
+            progress: Some(Arc::new(move |p: Progress| ev.lock().unwrap().push(p))),
+            input_suspects: 4,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.iterations, 2);
+    let events = events.lock().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.iterations, 2, "达到 max_iterations 时应补发收尾进度帧");
+    assert_eq!(last.worklist_remaining, 2);
+}

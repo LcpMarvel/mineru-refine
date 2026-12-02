@@ -802,3 +802,108 @@ fn cache_key_isolates_vision_and_max_iterations() {
         cache_key_for_opts("doc-sha", &max20)
     );
 }
+
+#[tokio::test]
+async fn vision_failure_does_not_mask_total_text_llm_fail_open_and_sets_reason() {
+    // 同时存在 split_table（视觉缺图搁置）和 pseudo_heading（文本 LLM 彻底不可用）：
+    // split_table 的视觉搁置绝不能充抵文本 LLM 成功次数，必须触发 fail-open 并写 failOpenReason。
+    let mut input = vision_doc_input();
+    input.push(
+        serde_json::from_value(json!({
+            "type": "text",
+            "text": "这是一段很长的正文段落被错误地标成了标题级别而且没有编号特征应该触发伪标题探测。",
+            "text_level": 1,
+            "page_idx": 2,
+            "bbox": bbox(120),
+        }))
+        .unwrap(),
+    );
+    let r = refine(
+        input.clone(),
+        RefineOptions {
+            chat: Some(Arc::new(ExplodingChat::new())),
+            load_image: Some(Arc::new(FnLoader(|_: &str| None))),
+            vision: Some(Arc::new(FnVision(|_: &[u8], _: &[u8]| {
+                Err(LlmError("vision down".into()))
+            }))),
+            log: silent(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(r.report.fail_open, "文本 LLM 全挂必须 fail-open");
+    assert!(
+        r.report
+            .fail_open_reason
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        "fail-open 必须填写 failOpenReason"
+    );
+    assert_eq!(
+        serde_json::to_value(&r.items).unwrap(),
+        serde_json::to_value(&input).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn vision_error_preserves_distinct_reason_and_detail() {
+    let r = run_vision(
+        vision_doc_input(),
+        chat_must_not_see_split_table(),
+        Some(load_image_png()),
+        Arc::new(FnVision(|_: &[u8], _: &[u8]| {
+            Err(LlmError("Qwen-VL 503 服务繁忙".into()))
+        })),
+    )
+    .await;
+    assert!(!r.report.fail_open);
+    assert!(r.report.fail_open_reason.is_none());
+    assert_eq!(r.report.dismissed_suspects.len(), 1);
+    assert_eq!(r.report.dismissed_suspects[0].reason, "vision_error");
+    assert!(
+        r.report.dismissed_suspects[0]
+            .detail
+            .contains("503 服务繁忙")
+    );
+}
+
+#[tokio::test]
+async fn zero_suspect_doc_with_mechanical_cleanup_succeeds_without_chat_client() {
+    // 即使不注入 chat 且没有任何 API key，0 疑点文档也能正常跑完机械清洗（不误 fail-open）。
+    let input = items_of(json!([
+        {
+            "type": "table",
+            "table_body": "<table><tr><td>日期</td><td>内容</td></tr><tr><td></td><td></td></tr></table>",
+            "page_idx": 0,
+            "bbox": bbox(0),
+        }
+    ]));
+    // 使用有效占位 modelConfig（若误尝试联网/读 key 会报错 fail-open；0 疑点不应构造客户端）
+    let r = refine(
+        input,
+        RefineOptions {
+            model_config: Some(mineru_refine::ModelConfig {
+                reasoning: Some(mineru_refine::ProviderConfig {
+                    provider: Some("openai".into()),
+                    model: "gpt-4o-mini".into(),
+                    key: None,
+                    base_url: None,
+                }),
+                vision: None,
+            }),
+            log: silent(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        !r.report.fail_open,
+        "0 疑点不应因未配置 reasoning key 而 fail-open"
+    );
+    assert!(r.report.fail_open_reason.is_none());
+    assert_eq!(
+        r.items[0].table_body(),
+        Some("<table><tr><td>日期</td><td>内容</td></tr></table>")
+    );
+    assert_eq!(op_counts_json(&r), json!({ "mechEmptyRow": 1 }));
+}
