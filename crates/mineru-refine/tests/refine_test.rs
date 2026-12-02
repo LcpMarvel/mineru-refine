@@ -755,3 +755,50 @@ async fn extra_char_dismissed_leaves_text_untouched() {
     );
     assert_eq!(r.report.dismissed, 1);
 }
+
+#[test]
+fn cache_key_isolates_vision_and_max_iterations() {
+    use mineru_refine::{cache_key_for, cache_key_for_opts};
+
+    let base = RefineOptions::default();
+    assert_eq!(
+        cache_key_for_opts("doc-sha", &base),
+        cache_key_for("doc-sha")
+    );
+
+    let with_img_dir = RefineOptions {
+        image_dir: Some("/tmp/doc".into()),
+        ..Default::default()
+    };
+    assert_ne!(
+        cache_key_for_opts("doc-sha", &base),
+        cache_key_for_opts("doc-sha", &with_img_dir)
+    );
+    assert!(cache_key_for_opts("doc-sha", &with_img_dir).contains(":vision-on:"));
+
+    let with_loader = RefineOptions {
+        load_image: Some(Arc::new(FnLoader(|_: &str| None))),
+        ..Default::default()
+    };
+    assert_eq!(
+        cache_key_for_opts("doc-sha", &with_img_dir),
+        cache_key_for_opts("doc-sha", &with_loader)
+    );
+
+    let max10 = RefineOptions {
+        max_iterations: Some(10),
+        ..Default::default()
+    };
+    let max20 = RefineOptions {
+        max_iterations: Some(20),
+        ..Default::default()
+    };
+    assert_ne!(
+        cache_key_for_opts("doc-sha", &base),
+        cache_key_for_opts("doc-sha", &max10)
+    );
+    assert_ne!(
+        cache_key_for_opts("doc-sha", &max10),
+        cache_key_for_opts("doc-sha", &max20)
+    );
+}

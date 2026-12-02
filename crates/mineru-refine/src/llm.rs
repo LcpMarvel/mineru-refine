@@ -543,6 +543,12 @@ impl ChatClient for DeepSeekClient {
 const QWEN_DEFAULT_BASE_URL: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
 const QWEN_DEFAULT_MODEL: &str = "qwen-vl-max";
 
+/// 实际生效的默认视觉裁决模型名（`QWEN_VISION_MODEL` 覆盖，默认 qwen-vl-max）。
+/// 进 refine 缓存 key——启用视觉且未显式配置 model_config.vision 时，换视觉模型不能命中旧缓存。
+pub fn effective_qwen_vision_model() -> String {
+    std::env::var("QWEN_VISION_MODEL").unwrap_or_else(|_| QWEN_DEFAULT_MODEL.into())
+}
+
 pub(crate) const QWEN_PROMPT: &str = "图1是 PDF 某页末尾的表格，图2是紧接着的下一页开头的表格。\
 判断图2是否是图1这张表被分页拆开的延续部分（看列网格是否同一套、切缝处内容/编号是否接续、图2有无自己独立的表头主题）。\
 只输出 JSON：{\"verdict\":\"merge\"|\"dismiss\",\"reason\":\"一句话依据\"}，merge=同一张表的延续，dismiss=两张不同的表。";
@@ -571,7 +577,7 @@ impl QwenVlClient {
             key,
             endpoint,
             redact_error_body,
-            model: std::env::var("QWEN_VISION_MODEL").unwrap_or_else(|_| QWEN_DEFAULT_MODEL.into()),
+            model: effective_qwen_vision_model(),
             http: http_client(),
         }))
     }

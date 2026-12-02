@@ -20,10 +20,10 @@ use crate::llm::{
 use crate::mechanical::mechanical_clean;
 use crate::types::{MineruItem, ProvenanceEntry, RefItem, RefineReport, RefineResult, WorkItem};
 use futures::FutureExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 // 0.5：split_table 视觉裁决；0.6：拆表检测放宽到链式 + split_table 仅视觉裁决；
 // 0.7：Rust 重写（逻辑对齐 0.6，实现换底）；
@@ -92,9 +92,67 @@ pub fn adaptive_max_iterations(actionable_suspects: usize) -> u64 {
     (2 * actionable_suspects as u64 + 16).clamp(48, 512)
 }
 
-// 缓存 key = sha256(源文件) + refineLogicVersion + model + promptVersion（只用源文件 SHA256 是错的）
-static CACHE: LazyLock<Mutex<HashMap<String, RefineResult>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+// 缓存 key = sha256(源文件) + refineLogicVersion + model + promptVersion + 影响产物的运行维度
+// 有界 LRU（上限 128 篇），防止常驻 HTTP server 无限膨胀 OOM。
+const MAX_CACHE_ENTRIES: usize = 128;
+
+struct LruCache {
+    cap: usize,
+    order: VecDeque<String>,
+    map: HashMap<String, RefineResult>,
+}
+
+impl LruCache {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            order: VecDeque::with_capacity(cap),
+            map: HashMap::with_capacity(cap),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<RefineResult> {
+        let val = self.map.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+        Some(val)
+    }
+
+    fn insert(&mut self, key: String, val: RefineResult) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.map.insert(key, val);
+            return;
+        }
+        while self.map.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
+    }
+}
+
+static CACHE: LazyLock<Mutex<LruCache>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(MAX_CACHE_ENTRIES)));
+
+fn lock_cache() -> MutexGuard<'static, LruCache> {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn cache_key_for(sha256: &str) -> String {
     format!(
@@ -103,9 +161,9 @@ pub fn cache_key_for(sha256: &str) -> String {
     )
 }
 
-/// 含混淆层配置的缓存 key：flag/混淆 prompt 版本/补充对都改变输出，必须进 key——
-/// 否则开关不同的两次调用会互相污染缓存。关 flag 时与 cache_key_for 完全一致。
-/// 补充对先排序：语义相同但顺序不同的配置必须命中同一份缓存。
+/// 含完整运行维度的缓存 key：模型配置/视觉开启与视觉模型/maxIterations/可选层 flag 与版本
+/// 均会改变输出，必须进 key——否则配置不同的两次调用会互相污染缓存。
+/// 全默认配置时与 `cache_key_for` 完全一致；补充对先排序，语义相同顺序不同命中同一份缓存。
 pub fn cache_key_for_opts(sha256: &str, opts: &RefineOptions) -> String {
     // 换模型必须命中不同缓存：model_config 存在时用其模型身份替换掉 env 默认模型段。
     let mut key = match &opts.model_config {
@@ -115,6 +173,25 @@ pub fn cache_key_for_opts(sha256: &str, opts: &RefineOptions) -> String {
         ),
         None => cache_key_for(sha256),
     };
+    let has_vision = opts.image_dir.is_some() || opts.load_image.is_some();
+    if has_vision {
+        let explicit_vision = opts
+            .model_config
+            .as_ref()
+            .and_then(|m| m.vision.as_ref())
+            .is_some();
+        if explicit_vision {
+            key = format!("{key}:vision-on");
+        } else {
+            key = format!(
+                "{key}:vision-on:{}",
+                crate::llm::effective_qwen_vision_model()
+            );
+        }
+    }
+    if let Some(max_iter) = opts.max_iterations {
+        key = format!("{key}:maxiter-{max_iter}");
+    }
     if opts.fix_ocr_confusion {
         let mut pairs = opts.extra_confusion_pairs.clone();
         pairs.sort();
@@ -134,7 +211,7 @@ pub fn cache_key_for_opts(sha256: &str, opts: &RefineOptions) -> String {
 
 /// 测试/运维用：清空进程内缓存。
 pub fn clear_refine_cache() {
-    CACHE.lock().unwrap().clear();
+    lock_cache().clear();
 }
 
 /// 按 `model_config.vision` 或环境变量构造默认视觉客户端（供核心与绑定层复用）。
@@ -211,9 +288,9 @@ pub async fn refine(items: Vec<MineruItem>, opts: RefineOptions) -> RefineResult
         opts.sha256.as_ref().map(|s| cache_key_for_opts(s, &opts))
     };
     if let Some(k) = &key
-        && let Some(hit) = CACHE.lock().unwrap().get(k)
+        && let Some(hit) = lock_cache().get(k)
     {
-        return hit.clone();
+        return hit;
     }
 
     let attempt = AssertUnwindSafe(refine_inner(&snapshot, &opts, &log))
@@ -222,7 +299,7 @@ pub async fn refine(items: Vec<MineruItem>, opts: RefineOptions) -> RefineResult
     match attempt {
         Ok(Ok(result)) => {
             if let Some(k) = key {
-                CACHE.lock().unwrap().insert(k, result.clone());
+                lock_cache().insert(k, result.clone());
             }
             result
         }
@@ -502,5 +579,52 @@ async fn apply_confusion_layer(
             log("混淆层异常 —— 丢弃本层全部结果，保留核心产物");
             (items, ConfusionOutcome::default())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_result(iterations: u64) -> RefineResult {
+        RefineResult {
+            items: vec![],
+            provenance: vec![],
+            report: RefineReport {
+                iterations,
+                ..RefineReport::default()
+            },
+        }
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used_and_respects_cap() {
+        let mut cache = LruCache::new(3);
+        cache.insert("a".into(), dummy_result(1));
+        cache.insert("b".into(), dummy_result(2));
+        cache.insert("c".into(), dummy_result(3));
+        // 命中 a，提升为最新；b 成为最久未用
+        assert_eq!(cache.get("a").unwrap().report.iterations, 1);
+        cache.insert("d".into(), dummy_result(4));
+        assert!(cache.get("b").is_none());
+        assert_eq!(cache.get("a").unwrap().report.iterations, 1);
+        assert_eq!(cache.get("c").unwrap().report.iterations, 3);
+        assert_eq!(cache.get("d").unwrap().report.iterations, 4);
+
+        // 覆盖已有键不膨胀容量
+        cache.insert("c".into(), dummy_result(30));
+        assert_eq!(cache.map.len(), 3);
+        assert_eq!(cache.order.len(), 3);
+        assert_eq!(cache.get("c").unwrap().report.iterations, 30);
+
+        // 超过默认上限 128 时严格封顶
+        let mut big = LruCache::new(MAX_CACHE_ENTRIES);
+        for i in 0..(MAX_CACHE_ENTRIES + 50) {
+            big.insert(format!("k{i}"), dummy_result(i as u64));
+        }
+        assert_eq!(big.map.len(), MAX_CACHE_ENTRIES);
+        assert_eq!(big.order.len(), MAX_CACHE_ENTRIES);
+        assert!(big.get("k0").is_none());
+        assert!(big.get(&format!("k{}", MAX_CACHE_ENTRIES + 49)).is_some());
     }
 }
