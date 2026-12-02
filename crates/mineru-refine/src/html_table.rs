@@ -102,13 +102,31 @@ fn is_strict_ascii_attr_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')
 }
 
+/// `data-*` 裸属性非 ASCII 后缀允许的附加字符：
+/// Unicode 组合标记（`\p{M}`，覆盖天城文元音附标、NFD 变音符等）、连接符/破折号（`\p{Pc}` / `\p{Pd}`）与中点分隔符（`·` / `・` / `･`）；
+/// 排除省略号（`…`/`⋯`/`︙`/`⋮`）等其余标点与数学符号。
+static BARE_DATA_NON_ASCII_EXTRA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[\p{M}\p{Pc}\p{Pd}·・･]$").expect("BARE_DATA_NON_ASCII_EXTRA 正则非法")
+});
+
+fn is_bare_data_attr_suffix_char(c: char) -> bool {
+    if is_strict_ascii_attr_char(c) || c.is_alphanumeric() {
+        return true;
+    }
+    if c.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 4];
+    BARE_DATA_NON_ASCII_EXTRA.is_match(c.encode_utf8(&mut buf))
+}
+
 /// 无 `=` 裸属性合法性校验：
 /// - 严格 ASCII 标识符（如 `nowrap`、`disabled`、`aria-hidden`、`xml:lang`）；
 /// - 或 `data-*` 形态的自定义数据属性（如 `<td data-列>`、`<td data-नाम>`、`<span data-cafe\u{0301}>`、`<td data-項目・番号>`）：
-///   后缀须至少含一个字母/数字，放行严格 ASCII 属性字符与非 ASCII 合法属性名字符，同时排除省略号占位符（`…`/`⋯`）与 ASCII 运算符。
+///   后缀须至少含一个字母/数字，且每个字符均为严格 ASCII 属性字符、Unicode 字母/数字、组合标记（`\p{M}`）、连接符/破折号（`\p{Pc}`/`\p{Pd}`）或中点分隔符。
 ///
 /// 显式赋值（带 `=`）仍放行任意合法 Unicode 属性名（如 `<time data-日期="2026-12-02">`），
-/// 同时拦住 OCR 正文里形似标签的比较式与占位符（如 `t<tr 且 t>0`、`x<y + 1>0`、`Use <td data-…> for metadata`）。
+/// 同时拦住 OCR 正文里形似标签的比较式与占位符（如 `t<tr 且 t>0`、`x<y + 1>0`、`Use <td data-…> for metadata`、`Use <td data-列名︙> for metadata`）。
 fn is_valid_bare_attr(attr: &[char]) -> bool {
     let Some((&first, rest)) = attr.split_first() else {
         return false;
@@ -126,10 +144,8 @@ fn is_valid_bare_attr(attr: &[char]) -> bool {
         return false;
     }
     let suffix = &attr[5..];
-    suffix.iter().all(|&c| {
-        (is_strict_ascii_attr_char(c) || (!c.is_ascii() && is_html_attr_name_char(c)))
-            && !matches!(c, '…' | '⋯')
-    }) && suffix.iter().any(|c| c.is_alphanumeric())
+    suffix.iter().all(|&c| is_bare_data_attr_suffix_char(c))
+        && suffix.iter().any(|c| c.is_alphanumeric())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -570,9 +586,9 @@ mod tests {
             .collect();
         assert_eq!(texts2, vec!["12月2日", "乙"]);
 
-        // 回归 3：OCR 正文里的比较式与占位符（`x<y 且 y>0`、`x<y + 1>0`、`t<tr 且 t>0`、`t<tr + 1>0`、`Use <td data-…> for metadata`）均不得被误吞成标签；
+        // 回归 3：OCR 正文里的比较式与占位符（`x<y 且 y>0`、`x<y + 1>0`、`t<tr 且 t>0`、`t<tr + 1>0`、`Use <td data-…> for metadata`、`Use <td data-列名︙> for metadata`）均不得被误吞成标签；
         // 合法 `data-*` 空值 Unicode 属性（含天城文元音附标 `<td data-नाम>`、NFD 组合符与中点 `<td data-項目・番号>`）及自定义元素 `<td-note>` 必须正确识别
-        let cmp_html = "<table><tr><td data-列>x<y 且 y>0</td><td>x<y + 1>0</td><td>t<tr 且 t>0</td><td>t<tr + 1>0</td><td>Use <td data-…> for metadata</td><td data-नाम>First</td><td data-項目・番号>JP</td><td><span data-cafe\u{0301}>NFD</span></td><td><td-note data-列=\"1\">甲</td-note></td></tr></table>";
+        let cmp_html = "<table><tr><td data-列>x<y 且 y>0</td><td>x<y + 1>0</td><td>t<tr 且 t>0</td><td>t<tr + 1>0</td><td>Use <td data-…> for metadata</td><td>Use <td data-列名︙> for metadata</td><td data-नाम>First</td><td data-項目・番号>JP</td><td><span data-cafe\u{0301}>NFD</span></td><td><td-note data-列=\"1\">甲</td-note></td></tr></table>";
         let chars3: Vec<char> = cmp_html.chars().collect();
         let tokens3 = scan_html_tokens(&chars3);
         let tr_opens3 = tokens3
@@ -585,8 +601,8 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "td"))
             .count();
         assert_eq!(
-            td_opens3, 9,
-            "应恰有 9 个 td，占位符 `<td data-…>` 与自定义 `<td-note>` 均不得误计为 td"
+            td_opens3, 10,
+            "应恰有 10 个 td，占位符 `<td data-…>`/`<td data-列名︙>` 与自定义 `<td-note>` 均不得误计为 td"
         );
         assert!(
             tokens3
@@ -608,6 +624,7 @@ mod tests {
                 "t<tr 且 t>0",
                 "t<tr + 1>0",
                 "Use <td data-…> for metadata",
+                "Use <td data-列名︙> for metadata",
                 "First",
                 "JP",
                 "NFD",
