@@ -79,8 +79,9 @@ struct ScanHint {
     no_gt_from: Option<usize>,
     no_double_quote_from: Option<usize>,
     no_single_quote_from: Option<usize>,
-    /// 已证明无法闭合的属性起始状态 `(attr_start_idx, is_table_tag)`，避免跨候选重复回扫同一畸形后缀
-    failed_attr_start: HashSet<(usize, bool)>,
+    /// 已证明无法闭合的属性起始状态 `(attr_start_idx, mode)`（`mode` 编码 `(is_closing, is_table_tag)`）；
+    /// 仅在某次扫描于引号属性值内跨过后续 `<` 候选时才写入，避免简单重复畸形片段 `<td x ` 产生无谓内存增长。
+    failed_attr_start: HashSet<(usize, u8)>,
 }
 
 impl ScanHint {
@@ -364,7 +365,7 @@ fn find_html_tag_end_with_hint(
     open: usize,
     hint: &mut ScanHint,
 ) -> Option<(usize, bool, bool)> {
-    let mut visited_attr_starts: Vec<(usize, bool)> = Vec::new();
+    let mut visited_attr_starts: Vec<(usize, u8)> = Vec::new();
     let res = find_html_tag_end_inner(chars, open, hint, &mut visited_attr_starts);
     if res.is_none() && !visited_attr_starts.is_empty() {
         hint.failed_attr_start.extend(visited_attr_starts);
@@ -376,7 +377,7 @@ fn find_html_tag_end_inner(
     chars: &[char],
     open: usize,
     hint: &mut ScanHint,
-    visited_attr_starts: &mut Vec<(usize, bool)>,
+    visited_attr_starts: &mut Vec<(usize, u8)>,
 ) -> Option<(usize, bool, bool)> {
     if chars.get(open) != Some(&'<') {
         return None;
@@ -431,7 +432,10 @@ fn find_html_tag_end_inner(
     let mut tag_has_hyphen = false;
     let mut tag_has_custom_only = false;
     let mut is_table_tag = false;
+    let mut attr_mode: u8 = u8::from(is_closing) << 1;
     let mut has_attr_value = false;
+    // 仅当本次扫描曾在引号属性值内跨过后续 `<` 候选时，后续候选才可能重新踏入本次访问过的 AttrName 起点
+    let mut crossed_lt_in_quote = false;
     for (j, &c) in chars.iter().enumerate().skip(name_start) {
         match state {
             TagState::TagName => {
@@ -456,8 +460,9 @@ fn find_html_tag_end_inner(
                     continue;
                 }
                 if is_html_whitespace(c) {
-                    // 按 HTML5 词法，起始标签与闭合标签统一进入 AttrSpace（忽略闭合标签上残留的多余属性如 `</td title="<td>">`）
+                    // 按 HTML5 词法，起始标签与闭合标签统一进入 AttrSpace（消费并忽略闭合标签残留属性如 `</td 隐藏 title="<td>">`）
                     is_table_tag = is_table_structure_tag(&chars[name_start..j]);
+                    attr_mode = (u8::from(is_closing) << 1) | u8::from(is_table_tag);
                     state = TagState::AttrSpace;
                     continue;
                 }
@@ -485,10 +490,12 @@ fn find_html_tag_end_inner(
                     continue;
                 }
                 if is_html_attr_name_char(c) {
-                    if hint.failed_attr_start.contains(&(j, is_table_tag)) {
+                    if hint.failed_attr_start.contains(&(j, attr_mode)) {
                         return None;
                     }
-                    visited_attr_starts.push((j, is_table_tag));
+                    if crossed_lt_in_quote {
+                        visited_attr_starts.push((j, attr_mode));
+                    }
                     state = TagState::AttrName(j);
                     continue;
                 }
@@ -499,20 +506,20 @@ fn find_html_tag_end_inner(
                     continue;
                 }
                 if c == '=' {
-                    state = TagState::BeforeAttrValue(is_valid_empty_assigned_attr(
-                        &chars[attr_start..j],
-                    ));
+                    state = TagState::BeforeAttrValue(
+                        is_closing || is_valid_empty_assigned_attr(&chars[attr_start..j]),
+                    );
                     continue;
                 }
                 if c == '>' {
-                    return is_valid_bare_attr(&chars[attr_start..j]).then_some((
+                    return (is_closing || is_valid_bare_attr(&chars[attr_start..j])).then_some((
                         j,
                         false,
                         has_attr_value,
                     ));
                 }
                 if c == '/' {
-                    if !is_valid_bare_attr(&chars[attr_start..j]) {
+                    if !(is_closing || is_valid_bare_attr(&chars[attr_start..j])) {
                         return None;
                     }
                     state = TagState::ClosingSpace;
@@ -526,15 +533,15 @@ fn find_html_tag_end_inner(
             }
             TagState::AfterAttrName(attr_start, attr_end) => {
                 if c == '=' {
-                    state = TagState::BeforeAttrValue(is_valid_empty_assigned_attr(
-                        &chars[attr_start..attr_end],
-                    ));
+                    state = TagState::BeforeAttrValue(
+                        is_closing || is_valid_empty_assigned_attr(&chars[attr_start..attr_end]),
+                    );
                     continue;
                 }
                 if is_html_whitespace(c) {
                     continue;
                 }
-                if !is_valid_bare_attr(&chars[attr_start..attr_end]) {
+                if !(is_closing || is_valid_bare_attr(&chars[attr_start..attr_end])) {
                     return None;
                 }
                 if c == '>' {
@@ -545,10 +552,12 @@ fn find_html_tag_end_inner(
                     continue;
                 }
                 if is_html_attr_name_char(c) {
-                    if hint.failed_attr_start.contains(&(j, is_table_tag)) {
+                    if hint.failed_attr_start.contains(&(j, attr_mode)) {
                         return None;
                     }
-                    visited_attr_starts.push((j, is_table_tag));
+                    if crossed_lt_in_quote {
+                        visited_attr_starts.push((j, attr_mode));
+                    }
                     state = TagState::AttrName(j);
                     continue;
                 }
@@ -602,6 +611,8 @@ fn find_html_tag_end_inner(
                 if c == q {
                     state = TagState::AttrSpace;
                     unquoted_scan_from = j + 1;
+                } else if c == '<' {
+                    crossed_lt_in_quote = true;
                 }
             }
         }
@@ -717,8 +728,9 @@ fn find_unmatched_custom_tag_indices(
         .enumerate()
         .filter_map(|(idx, tok)| match tok {
             HtmlToken::Tag { name, .. } if is_custom_element_tag_name(name) && !matched[idx] => {
-                let is_closing = name.starts_with('/');
-                (is_closing || !token_has_attr_value[idx]).then_some(idx)
+                // 带显式 `attr=val` 的未配对自定义标签（含起始与闭合，如 `</ocr-note title="<span data-code='CE0'>">`）
+                // 保持为标签，不把属性值内嵌标记暴露给 OCR 混淆检测；仅对无显式赋值的孤立形态退回文本。
+                (!token_has_attr_value[idx]).then_some(idx)
             }
             _ => None,
         })
@@ -1097,7 +1109,8 @@ mod tests {
         let extra = "<table><caption>Heading<td --label=O'Reilly>隐式退出标题</td>\
             <td><ocr-note title=\"Close with </td>\" data-example=\"<td>\">完整属性文本</td/>\
             <td data-می\u{200C}رود>波斯数据属性</td />\
-            <td>A</td title=\"<td>\"><td>B</td>\
+            <td>A</td 隐藏 title=\"<td>\"><td>B</td>\
+            <td>P</ocr-note title=\"<span data-code='CE0'>\">Q</td>\
             <td style=font-family:'Arial'>字面引号值</td>\
             <td>C<td -label=O'Reilly's>省略闭合格</td>\
             <td data-label:=O'Reilly>带冒号无引号值</td>\
@@ -1116,12 +1129,12 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 12,
-            "应恰有 12 个 td（残留属性闭合 `</td title=\"<td>\">` 与无引号字面引号均不得丢格或拆出新格）"
+            ex_td_opens, 13,
+            "应恰有 13 个 td（残留属性闭合 `</td 隐藏 title=\"<td>\">` 与无引号字面引号均不得丢格或拆出新格）"
         );
         assert_eq!(
-            ex_td_closes, 11,
-            "尾斜杠闭合 `</td/>`、`</td />` 与残留属性闭合 `</td title=...>` 均应识别为 /td（其中 1 格省略闭合）"
+            ex_td_closes, 12,
+            "尾斜杠闭合 `</td/>`、`</td />` 与残留属性闭合 `</td 隐藏 title=...>` 均应识别为 /td（其中 1 格省略闭合）"
         );
         assert!(
             ex_tokens
@@ -1145,6 +1158,8 @@ mod tests {
                 "波斯数据属性",
                 "A",
                 "B",
+                "P",
+                "Q",
                 "字面引号值",
                 "C",
                 "省略闭合格",
@@ -1156,11 +1171,23 @@ mod tests {
             ]
         );
 
-        // 6) 重复交错引号畸形标签 `<td a=' " x=n' b=" ` × 5000 须借 failed_attr_start 记忆化在线性时间内完成
+        // 6) 重复交错引号畸形标签 `<td a=' " x=n' b=" ` × 5000 须借 failed_attr_start 记忆化在线性时间内完成；
+        //    而无引号跨 `<` 的简单重复畸形片段 `<td x ` × 5000 不得写入 failed_attr_start（零额外哈希内存）
         let malformed = "<td a=' \" x=n' b=\" ".repeat(5000);
         let m_chars: Vec<char> = malformed.chars().collect();
         let m_tokens = scan_html_tokens(&m_chars);
         assert_eq!(m_tokens.len(), 1);
         assert!(matches!(m_tokens[0], HtmlToken::Text { .. }));
+
+        let simple_malformed = "<td x ".repeat(5000);
+        let sm_chars: Vec<char> = simple_malformed.chars().collect();
+        let mut sm_hint = ScanHint::default();
+        for idx in (0..sm_chars.len()).step_by(6) {
+            assert!(find_html_tag_end_with_hint(&sm_chars, idx, &mut sm_hint).is_none());
+        }
+        assert!(
+            sm_hint.failed_attr_start.is_empty(),
+            "未在引号内跨 `<` 的简单失败片段不得向 failed_attr_start 累积内存"
+        );
     }
 }
