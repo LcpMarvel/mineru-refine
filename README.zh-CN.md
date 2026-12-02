@@ -504,6 +504,7 @@ HTML 标签骨架在构造上不可触碰(替换只发生在单元格内层区�
 | `MINERU_REFINE_HOST` | 否 | HTTP server 绑定地址,默认 `127.0.0.1`(需跨机访问请显式设 `0.0.0.0`) |
 | `MINERU_REFINE_PORT` | 否 | HTTP server 端口,默认 8771 |
 | `MINERU_REFINE_ALLOWED_IMAGE_ROOT` | 否 | 可选 HTTP server 安全白名单根目录:限制 `imageDir` 必须落在该目录之内 |
+| `MINERU_REFINE_ALLOW_CUSTOM_BASE_URL` | 否 | 设为 `1`/`true` 才允许 HTTP 请求传自定义 `modelConfig.*.baseUrl`(且必须显式附带非空 `key`,绝不向调用方端点发送服务端 env 密钥) |
 | `MINERU_REFINE_MAX_BODY_MB` | 否 | HTTP server 单次请求体上限(MiB),默认 `64`(范围 `1..=1024`) |
 | `MINERU_REFINE_HTTP_TIMEOUT_SECS` | 否 | 单次 LLM HTTP 请求超时(秒),默认 `120`(范围 `1..=3600`) |
 

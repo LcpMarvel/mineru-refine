@@ -986,7 +986,8 @@ pub async fn run_loop(
         // 一批最多 concurrency 个互不冲突的单元并行裁决：
         // 若某单元触碰的 item ID（自身 / 后块 / separated_caption 的标题与表格）已被同批前序单元占用，
         // 顺延至下一轮，避免并行抢锁导致无效重试或无谓搁置。
-        let batch_limit = concurrency.min((max_iterations - iterations) as usize);
+        let remaining_budget = usize::try_from(max_iterations - iterations).unwrap_or(usize::MAX);
+        let batch_limit = concurrency.min(remaining_budget).min(units.len());
         let mut batch: Vec<Unit> = Vec::with_capacity(batch_limit);
         let mut claimed_ids: HashSet<String> = HashSet::new();
         for unit in units {

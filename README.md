@@ -602,6 +602,7 @@ pool.
 | `MINERU_REFINE_HOST` | No | HTTP server bind host, defaults to `127.0.0.1` (set `0.0.0.0` explicitly for remote access) |
 | `MINERU_REFINE_PORT` | No | HTTP server port, defaults to `8771` |
 | `MINERU_REFINE_ALLOWED_IMAGE_ROOT` | No | Optional HTTP server allowlist root: restricts `imageDir` to directories inside this root |
+| `MINERU_REFINE_ALLOW_CUSTOM_BASE_URL` | No | Set to `1`/`true` to permit caller-supplied `modelConfig.*.baseUrl` over HTTP (requires an explicit non-empty `key`; server env credentials are never sent to caller-chosen endpoints) |
 | `MINERU_REFINE_MAX_BODY_MB` | No | HTTP server max JSON body size in MiB, defaults to `64` (range `1..=1024`) |
 | `MINERU_REFINE_HTTP_TIMEOUT_SECS` | No | Per-request LLM HTTP timeout in seconds, defaults to `120` (range `1..=3600`) |
 

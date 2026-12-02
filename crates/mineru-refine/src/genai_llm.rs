@@ -74,7 +74,8 @@ pub struct ModelConfig {
 impl ProviderConfig {
     /// 校验配置合法性（模型非空、provider 可解析、端点 URL 与凭证方案无冲突）。
     /// 供 `refine()` 在查缓存前早检，确保冷/热缓存对非法配置行为完全一致。
-    pub(crate) fn validate(&self) -> Result<(), LlmError> {
+    /// 校验配置结构（未知厂商、空模型名、非法 URL、Basic Auth userinfo 与显式 key 冲突等）。
+    pub fn validate(&self) -> Result<(), LlmError> {
         validate_provider_config(self).map(|_| ())
     }
 

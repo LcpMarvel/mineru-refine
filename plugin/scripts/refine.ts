@@ -11,7 +11,7 @@
 // 末行输出一行 JSON 摘要，供上层程序化读取。
 
 import { cp, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 // MinerU 批量 API 的 zip 解包出一批带 UUID 前缀的原始件（<uuid>_origin.pdf /
 // _model.json / _content_list.json / _content_list_v2.json …），fetch 已归一化出无前缀的
@@ -46,7 +46,9 @@ async function resolveRealPath(target: string): Promise<string> {
 
 function isSameOrInside(child: string, parent: string): boolean {
   const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  const escapesParent =
+    rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel);
+  return rel === "" || !escapesParent;
 }
 
 const contentPath = join(srcDir, "content_list.json");

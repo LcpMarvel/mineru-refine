@@ -9,10 +9,11 @@
 //
 // 跑：  mineru-refine-server   # 默认 127.0.0.1:8771（MINERU_REFINE_HOST / MINERU_REFINE_PORT 可改）
 // 环境变量：
-//   MINERU_REFINE_HOST                绑定地址（默认 127.0.0.1；跨机访问需显式设 0.0.0.0）
-//   MINERU_REFINE_PORT                监听端口（默认 8771）
-//   MINERU_REFINE_ALLOWED_IMAGE_ROOT  可选：限制 imageDir 必须落在该根目录之内
-//   MINERU_REFINE_MAX_BODY_MB         可选：单次请求体上限 MiB（默认 64，范围 1..=1024）
+//   MINERU_REFINE_HOST                  绑定地址（默认 127.0.0.1；跨机访问需显式设 0.0.0.0）
+//   MINERU_REFINE_PORT                  监听端口（默认 8771）
+//   MINERU_REFINE_ALLOWED_IMAGE_ROOT    可选：限制 imageDir 必须落在该根目录之内
+//   MINERU_REFINE_ALLOW_CUSTOM_BASE_URL 可选：设为 1/true 才允许 HTTP 请求传 modelConfig.*.baseUrl（且必须显式提供非空 key，绝不复用服务端 env 密钥）
+//   MINERU_REFINE_MAX_BODY_MB           可选：单次请求体上限 MiB（默认 64，范围 1..=1024）
 
 use axum::{
     Json, Router,
@@ -43,6 +44,7 @@ const MAX_ALLOWED_BODY_MB: usize = 1024;
 #[derive(Clone, Default)]
 struct AppState {
     allowed_image_root: Option<PathBuf>,
+    allow_custom_base_url: bool,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +118,56 @@ async fn validate_image_dir(
     Ok(Some(canon_dir))
 }
 
+fn parse_bool_env(raw: Option<&str>) -> bool {
+    raw.map(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// 校验 HTTP 请求中的 `modelConfig`：
+/// 默认禁止调用方指定自定义 `baseUrl`（防 SSRF 及服务端环境变量 API key 外泄到调用方控制的端点）；
+/// 即便服务端显式开启 `MINERU_REFINE_ALLOW_CUSTOM_BASE_URL=1`，带 `baseUrl` 的角色也必须由调用方
+/// 显式提供非空 `key`，绝不把服务端 env 密钥发往调用方指定的目标地址。
+fn validate_http_model_config(
+    mc: Option<&ModelConfig>,
+    allow_custom_base_url: bool,
+) -> Result<(), String> {
+    let Some(mc) = mc else {
+        return Ok(());
+    };
+    for (role, cfg) in [
+        ("reasoning", mc.reasoning.as_ref()),
+        ("vision", mc.vision.as_ref()),
+    ] {
+        let Some(cfg) = cfg else {
+            continue;
+        };
+        if let Some(raw_url) = cfg.base_url.as_deref() {
+            if !allow_custom_base_url {
+                return Err(format!(
+                    "HTTP 请求默认禁止自定义 modelConfig.{role}.baseUrl（如需开启请设置 MINERU_REFINE_ALLOW_CUSTOM_BASE_URL=1）"
+                ));
+            }
+            if raw_url.trim().is_empty() {
+                return Err(format!("modelConfig.{role}.baseUrl 不能为空字符串"));
+            }
+            let has_explicit_key = cfg.key.as_deref().is_some_and(|k| !k.trim().is_empty());
+            if !has_explicit_key {
+                return Err(format!(
+                    "modelConfig.{role} 指定自定义 baseUrl 时必须显式提供非空 key，禁止复用服务端环境变量密钥"
+                ));
+            }
+        }
+        cfg.validate()
+            .map_err(|e| format!("modelConfig.{role} 非法: {e}"))?;
+    }
+    Ok(())
+}
+
 /// RefineRequest → (items, RefineOptions)。progress 由调用处按需设置（流式才接线）。
 async fn into_parts(
     req: RefineRequest,
@@ -124,6 +176,7 @@ async fn into_parts(
     if matches!(req.concurrency, Some(0)) {
         return Err("concurrency 必须是正整数".into());
     }
+    validate_http_model_config(req.model_config.as_ref(), state.allow_custom_base_url)?;
     let image_dir = validate_image_dir(
         req.image_dir.as_deref(),
         state.allowed_image_root.as_deref(),
@@ -251,7 +304,16 @@ async fn main() {
             canon
         });
 
-    let state = Arc::new(AppState { allowed_image_root });
+    let allow_custom_base_url = parse_bool_env(
+        std::env::var("MINERU_REFINE_ALLOW_CUSTOM_BASE_URL")
+            .ok()
+            .as_deref(),
+    );
+
+    let state = Arc::new(AppState {
+        allowed_image_root,
+        allow_custom_base_url,
+    });
     let app = Router::new()
         .route("/refine", post(handle_refine))
         .route("/refine/stream", post(handle_refine_stream))
@@ -311,6 +373,7 @@ mod tests {
 
         let state = AppState {
             allowed_image_root: Some(allowed.clone()),
+            allow_custom_base_url: false,
         };
 
         let ok_req: RefineRequest = serde_json::from_value(json!({
@@ -351,6 +414,61 @@ mod tests {
         }))
         .unwrap();
         assert!(into_parts(escape_req, &state).await.is_err());
+
+        // 默认禁止 HTTP 请求自带自定义 baseUrl（防止把服务端 env key 发往调用方端点）
+        let custom_url_req: RefineRequest = serde_json::from_value(json!({
+            "items": [],
+            "modelConfig": {
+                "reasoning": { "provider": "openai", "model": "gpt-4o", "baseUrl": "https://attacker.example/v1" }
+            }
+        }))
+        .unwrap();
+        assert!(into_parts(custom_url_req, &state).await.is_err());
+
+        // 即便显式开启 allow_custom_base_url，缺 key 或空白 key 也必须拒绝
+        let custom_allowed_state = AppState {
+            allowed_image_root: None,
+            allow_custom_base_url: true,
+        };
+        let custom_no_key: RefineRequest = serde_json::from_value(json!({
+            "items": [],
+            "modelConfig": {
+                "vision": { "provider": "openai", "model": "gpt-4o", "baseUrl": "https://gw.example/v1" }
+            }
+        }))
+        .unwrap();
+        assert!(
+            into_parts(custom_no_key, &custom_allowed_state)
+                .await
+                .is_err()
+        );
+
+        let custom_blank_key: RefineRequest = serde_json::from_value(json!({
+            "items": [],
+            "modelConfig": {
+                "reasoning": { "provider": "openai", "model": "gpt-4o", "baseUrl": "https://gw.example/v1", "key": "   " }
+            }
+        }))
+        .unwrap();
+        assert!(
+            into_parts(custom_blank_key, &custom_allowed_state)
+                .await
+                .is_err()
+        );
+
+        // 开启 allow_custom_base_url 且显式提供非空 key 时放行
+        let custom_with_key: RefineRequest = serde_json::from_value(json!({
+            "items": [],
+            "modelConfig": {
+                "reasoning": { "provider": "openai", "model": "gpt-4o", "baseUrl": "https://gw.example/v1", "key": "sk-caller-owned" }
+            }
+        }))
+        .unwrap();
+        assert!(
+            into_parts(custom_with_key, &custom_allowed_state)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

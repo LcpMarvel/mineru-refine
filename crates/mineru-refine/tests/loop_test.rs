@@ -825,3 +825,36 @@ async fn conflict_aware_batching_serializes_overlapping_suspects() {
         "共享 it_0002 的两个疑点不得落入同一并发批次"
     );
 }
+
+#[tokio::test]
+async fn huge_concurrency_and_max_iterations_do_not_overallocate() {
+    let input = items_of(json!([
+        { "type": "text", "text": "这是一段很长的正文段落被错误地标成了标题级别而且没有编号特征应该触发伪标题探测。", "text_level": 1, "page_idx": 0, "bbox": bbox(0) },
+    ]));
+    let (ref_items, next_id) = assign_ids(&input);
+    let chat = FnChat::new(move |messages: &[Message], _: &Value| {
+        let (_, id, _) = parse_suspect(common::first_user_content(messages))?;
+        Ok(call(
+            "dismiss",
+            json!({ "id": id, "reason": "超大上限不 OOM" }),
+        ))
+    });
+    let r = run_loop(
+        ref_items,
+        next_id,
+        LoopOptions {
+            max_iterations: u64::MAX,
+            max_rounds_per_suspect: DEFAULT_MAX_ROUNDS,
+            concurrency: usize::MAX,
+            chat: Arc::new(chat),
+            load_image: None,
+            vision: None,
+            log: silent_log(),
+            progress: None,
+            input_suspects: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.dismissed, 1);
+}
