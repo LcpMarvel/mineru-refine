@@ -280,10 +280,10 @@ fn is_deferrable_open_bare_attr(attr: &[char]) -> bool {
     is_valid_closing_attr(attr) && attr.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 判断无引号/缺值属性名是否形似数学变量或算式左值（如 `u=v`、`u=>0`、`x1=y1`、`x_1=0`、`α=0`、`a-b=0`、`a-=1`、`a+b=0`、`f(x)=0`），
+/// 判断无引号/缺值属性名是否形似 ASCII 数学变量或算式左值（如 `u=v`、`u=>0`、`x1=y1`、`x_1=0`、`a-b=0`、`a-=1`、`a+b=0`、`f(x)=0`），
 /// 仅用于在起始标签已出现可疑裸属性（如 `且` / `隐藏`）时区分 OCR 比较式与真实 HTML 属性赋值：
-/// 真实 HTML 属性（`colspan=2`、`rowspan=`、`_=`、`inputmode=numeric`、`onclick=toggle()`、`v-on:click.stop=toggle`、
-/// `data-_=`、`data-温度℃=20`、`列名=温度`、`id=c1` 等）一律返回 `false`，直接作为强 HTML 属性证据放行。
+/// 真实 HTML 属性（含 `colspan=2`、`rowspan=`、`_=`、`inputmode=numeric`、`onclick=toggle()`、`v-on:click.stop=toggle`、
+/// `data-_=`、`data-温度℃=20`、`列名=温度`、`列=温度`、`id=c1` 等）一律返回 `false`，直接作为强 HTML 属性证据放行。
 fn is_math_like_attr_lhs(attr: &[char]) -> bool {
     if attr.is_empty()
         || attr.iter().any(|&c| matches!(c, '…' | '⋯' | '︙' | '⋮'))
@@ -306,7 +306,7 @@ fn is_math_like_attr_lhs(attr: &[char]) -> bool {
         let Some((&first, rest)) = seg.split_first() else {
             return false;
         };
-        first.is_alphabetic()
+        first.is_ascii_alphabetic()
             && (rest.iter().all(|c| c.is_ascii_digit())
                 || (rest.starts_with(&['_'])
                     && rest.len() >= 2
@@ -326,11 +326,11 @@ fn encode_attr_memo_mode(
     is_custom_open: bool,
     is_closing: bool,
     is_table_tag: bool,
-    has_quoted_attr: bool,
+    has_quoted_lt: bool,
     has_strong_attr: bool,
     has_suspect_bare_attr: bool,
 ) -> u8 {
-    let validity_state = if has_quoted_attr {
+    let validity_state = if has_quoted_lt {
         0u8
     } else if has_strong_attr {
         1u8
@@ -570,7 +570,11 @@ fn find_html_tag_end_inner(
     let mut is_custom_open = false;
     let mut is_table_tag = false;
     let mut has_attr_value = false;
-    let mut has_quoted_attr = false;
+    // 是否已有包含 `<` 的已完成引号属性值（如 `title="Use <td> here"`）：
+    // 仅在此情况下容错末尾畸形缺值占位符（`<td title="Use <td> here" data-...=>`），防引号内 `<td>` 被重扫泄露，
+    // 同时保持普通带引号占位符（`Use <td title="name" data-…=> for metadata`）仍退回正文。
+    let mut has_quoted_lt = false;
+    let mut current_quote_has_lt = false;
     // 是否已获得强 HTML 属性证据（至少一个已完成引号属性值，或非数学左值的无引号属性）；
     // 起始标签上出现非标准裸属性（如 `隐藏` 或 `且`）时：
     // - 普通标签须具备强属性证据才放行（保留 `<td 隐藏 title="Use <td> here">` / `<td 隐藏 colspan=2>` / `<td 隐藏 onclick=toggle()>` /
@@ -657,7 +661,7 @@ fn find_html_tag_end_inner(
                         is_custom_open,
                         is_closing,
                         is_table_tag,
-                        has_quoted_attr,
+                        has_quoted_lt,
                         has_strong_attr,
                         has_suspect_bare_attr,
                     );
@@ -771,7 +775,7 @@ fn find_html_tag_end_inner(
                         is_custom_open,
                         is_closing,
                         is_table_tag,
-                        has_quoted_attr,
+                        has_quoted_lt,
                         has_strong_attr,
                         has_suspect_bare_attr,
                     );
@@ -798,6 +802,7 @@ fn find_html_tag_end_inner(
                         return None;
                     }
                     has_attr_value = true;
+                    current_quote_has_lt = false;
                     state = TagState::QuotedValue('"', j);
                     continue;
                 }
@@ -806,6 +811,7 @@ fn find_html_tag_end_inner(
                         return None;
                     }
                     has_attr_value = true;
+                    current_quote_has_lt = false;
                     state = TagState::QuotedValue('\'', j);
                     continue;
                 }
@@ -814,10 +820,10 @@ fn find_html_tag_end_inner(
                 }
                 if c == '>' {
                     // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td data-_=>`、`<td 列名=>`、`<td 隐藏 _=>`）：
-                    // 若前面已有完成引号属性（如 `<td title="Use <td> here" data-...=>`），直接恢复外层标签防泄露引号内 `<td>`；
-                    // 否则要求 `empty_ok`（拦住独立占位符 `<td data-...=>`）且遇可疑裸属性时具备非数学左值强证据（拦住 `t<tr 且 u=>0`）。
+                    // 若前面已有含 `<` 的完成引号属性（如 `<td title="Use <td> here" data-...=>`），恢复外层标签防泄露引号内 `<td>`；
+                    // 否则要求 `empty_ok`（拦住 `Use <td title="name" data-…=> for metadata` 与独立 `<td data-...=>`）且遇可疑裸属性时具备强证据（拦住 `t<tr 且 u=>0`）。
                     return (is_table_tag
-                        && (has_quoted_attr
+                        && (has_quoted_lt
                             || (empty_ok
                                 && (!has_suspect_bare_attr
                                     || has_strong_attr
@@ -856,11 +862,14 @@ fn find_html_tag_end_inner(
             }
             TagState::QuotedValue(q, _) => {
                 if c == q {
-                    has_quoted_attr = true;
+                    if current_quote_has_lt {
+                        has_quoted_lt = true;
+                    }
                     has_strong_attr = true;
                     state = TagState::AttrSpace;
                     unquoted_scan_from = j + 1;
                 } else if c == '<' {
+                    current_quote_has_lt = true;
                     crossed_lt_in_quote = true;
                 }
             }
@@ -1393,6 +1402,8 @@ mod tests {
             <td 隐藏 data-col1=2>裸属性加数据列</td>\
             <td 隐藏 data-温度℃=20>温度数据格</td>\
             <td 隐藏 列名=温度>中文属性格</td>\
+            <td 隐藏 列=温度>单字中文属性</td>\
+            <td>Use <td title=\"name\" data-…=> for metadata</td>\
             <td><ocr-note 注释 code=CE0>配对注释格</ocr-note>与<ocr-note 注释 x=1>弱属性配对</ocr-note>与<ocr-note 注释 x=1 />自闭合后</td>\
             <td><ocr-note class=outer><ocr-note 注释 x=1>嵌套外层未闭</ocr-note></td>\
             <td><max-min>x<max-min 且 y>0</max-min></td>\
@@ -1420,11 +1431,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 33,
-            "应恰有 33 个 td（含 `<td 隐藏 _=>`、`<td title=\"Use <td> here\" data-...=>`、`<td 隐藏 列名=温度>`、后置 `<max-min 注释 x=1>` 配对与残留属性闭合）"
+            ex_td_opens, 35,
+            "应恰有 35 个 td（含 `<td 隐藏 列=温度>`、`<td 隐藏 _=>`、`<td title=\"Use <td> here\" data-...=>`，同时 `Use <td title=\"name\" data-…=>` 须退回正文）"
         );
         assert_eq!(
-            ex_td_closes, 32,
+            ex_td_closes, 34,
             "闭合标签占位符 `</td data-…>` / `</td data-…=>` / `</td ...>` 不得误判为 /td（其中 1 格省略闭合）"
         );
         let ex_tr_opens = ex_tokens
@@ -1467,6 +1478,8 @@ mod tests {
                 "裸属性加数据列",
                 "温度数据格",
                 "中文属性格",
+                "单字中文属性",
+                "Use <td title=\"name\" data-…=> for metadata",
                 "配对注释格",
                 "与",
                 "弱属性配对",
