@@ -280,66 +280,64 @@ fn is_deferrable_open_bare_attr(attr: &[char]) -> bool {
     is_valid_closing_attr(attr) && attr.iter().any(|c| c.is_alphanumeric())
 }
 
-/// 可作为强 HTML 属性证据的无引号/缺值属性名（用于区分真实 HTML 标签与 OCR 数学比较式）：
-/// - 带 `=` 赋值的合法 `data-*` 属性（含 `data-_=`、`data-温度℃=20`、`data-col1=2`，拦住 `data-…=` / `data-...=` / `data-···=`）；
-/// - 合法 ASCII/Unicode 属性标识符（含 `-`/`:`/`_` 分段、框架简写 `@`/`:` 及带 `-`/`:` 指令的点号修饰符，如 `colspan=2`、`rowspan=`、
-///   `inputmode=numeric`、`onclick=toggle()`、`v-on:click.stop=toggle`、`列名=温度`、`数据-1=2`）：
-///   各分段非空，纯 ASCII 分段须至少含一段长度 ≥ 3（或 `id`/`is`）的纯字母词，含非 ASCII 分段须至少含 2 个字母字符，
-///   从而拦住单字母/双字母/下标/算式赋值（`u=v`、`α=0`、`u=>0`、`x1=y1`、`x_1=0`、`dx=0`、`a-b=0`、`α-β=0`、`a-=1`、`fig.1=2`）。
-fn is_strong_unquoted_attr_name(attr: &[char]) -> bool {
-    if has_data_prefix(attr) {
-        return is_valid_assigned_data_attr(attr);
-    }
-    let (has_shorthand, body) = match attr.split_first() {
-        Some((&('@' | ':'), rest)) if !rest.is_empty() => (true, rest),
-        _ => (false, attr),
-    };
-    if body.len() < 2
-        || !body[0].is_alphabetic()
-        || body.iter().any(|&c| matches!(c, '…' | '⋯' | '︙' | '⋮'))
-        || body.windows(3).any(|w| w == ['.', '.', '.'])
-        || is_dot_placeholder(body)
+/// 判断无引号/缺值属性名是否形似数学变量或算式左值（如 `u=v`、`u=>0`、`x1=y1`、`x_1=0`、`α=0`、`a-b=0`、`a-=1`、`a+b=0`、`f(x)=0`），
+/// 仅用于在起始标签已出现可疑裸属性（如 `且` / `隐藏`）时区分 OCR 比较式与真实 HTML 属性赋值：
+/// 真实 HTML 属性（`colspan=2`、`rowspan=`、`_=`、`inputmode=numeric`、`onclick=toggle()`、`v-on:click.stop=toggle`、
+/// `data-_=`、`data-温度℃=20`、`列名=温度`、`id=c1` 等）一律返回 `false`，直接作为强 HTML 属性证据放行。
+fn is_math_like_attr_lhs(attr: &[char]) -> bool {
+    if attr.is_empty()
+        || attr.iter().any(|&c| matches!(c, '…' | '⋯' | '︙' | '⋮'))
+        || attr.windows(3).any(|w| w == ['.', '.', '.'])
+        || is_dot_placeholder(attr)
     {
-        return false;
+        return true;
     }
-    let allows_dot_modifier = has_shorthand || body.iter().any(|&c| matches!(c, '-' | ':'));
-    let mut has_strong_seg = false;
-    for seg in body.split(|&c| matches!(c, '-' | ':' | '_') || (allows_dot_modifier && c == '.')) {
-        if seg.is_empty() {
-            return false;
-        }
-        if seg.iter().all(|c| c.is_ascii_alphanumeric()) {
-            if seg.iter().all(|c| c.is_ascii_alphabetic())
-                && (seg.len() >= 3 || eq_ascii_ci(seg, "id") || eq_ascii_ci(seg, "is"))
-            {
-                has_strong_seg = true;
-            }
-        } else if seg.iter().any(|c| !c.is_ascii())
-            && seg.iter().all(|&c| is_bare_data_attr_suffix_char(c))
-        {
-            if seg.iter().filter(|c| c.is_alphabetic()).count() >= 2 {
-                has_strong_seg = true;
-            }
-        } else {
-            return false;
-        }
+    if has_data_prefix(attr) {
+        return !is_valid_assigned_data_attr(attr);
     }
-    has_strong_seg
+    if attr
+        .iter()
+        .any(|&c| matches!(c, '+' | '*' | '(' | ')' | '^' | '%' | '!'))
+        || matches!(attr.last(), Some('-'))
+    {
+        return true;
+    }
+    let is_single_math_var = |seg: &[char]| {
+        let Some((&first, rest)) = seg.split_first() else {
+            return false;
+        };
+        first.is_alphabetic()
+            && (rest.iter().all(|c| c.is_ascii_digit())
+                || (rest.starts_with(&['_'])
+                    && rest.len() >= 2
+                    && rest[1..].iter().all(|c| c.is_ascii_digit())))
+    };
+    if is_single_math_var(attr) {
+        return true;
+    }
+    attr.contains(&'-') && attr.split(|&c| c == '-').all(is_single_math_var)
+}
+
+fn is_strong_unquoted_attr_name(attr: &[char]) -> bool {
+    !is_math_like_attr_lhs(attr)
 }
 
 fn encode_attr_memo_mode(
     is_custom_open: bool,
     is_closing: bool,
     is_table_tag: bool,
+    has_quoted_attr: bool,
     has_strong_attr: bool,
     has_suspect_bare_attr: bool,
 ) -> u8 {
-    let validity_state = if has_strong_attr {
+    let validity_state = if has_quoted_attr {
         0u8
-    } else if has_suspect_bare_attr {
-        2u8
-    } else {
+    } else if has_strong_attr {
         1u8
+    } else if has_suspect_bare_attr {
+        3u8
+    } else {
+        2u8
     };
     (u8::from(is_custom_open) << 4)
         | (u8::from(is_closing) << 3)
@@ -464,17 +462,6 @@ enum TagState {
     QuotedValue(char, usize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CustomOpenerKind {
-    /// 非暂缓的普通起始标签（按 `keep_unmatched_custom` 区分是否依赖配对存活）
-    Ordinary,
-    /// 含可疑裸属性但带显式赋值的暂缓起始标签（如 `<ocr-note 注释 x=1>`）：
-    /// 让位于无赋值的普通起始标签（`<max-min>`），但优先于自身已可独立保留的外层标签（`<ocr-note class=outer>`）
-    ProvisionalAssigned,
-    /// 含可疑裸属性且无显式赋值的暂缓起始标签（如 `<ocr-note 注释>` 或 `x<max-min 且 y>0`）：配对优先级最低
-    ProvisionalBare,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct TagMatch {
     close: usize,
@@ -485,8 +472,10 @@ struct TagMatch {
     /// - 含可疑裸属性且无强属性的自定义起始标签（如 `<ocr-note 注释 x=1>`）仍先进入配对阶段：
     ///   同格有 `</ocr-note>` 则双向确认保留，孤立比较式（如 `x<a-b 且 u=v 且 z>0`）因无引号必不含 `<`，安全退回文本。
     keep_unmatched_custom: bool,
-    /// 自定义起始标签的配对优先级分类。
-    custom_opener: CustomOpenerKind,
+    /// 是否为含可疑裸属性且完全无 `=` 赋值的暂缓自定义起始标签（如 `<ocr-note 注释>` 或 `x<max-min 且 y>0`）：
+    /// 同格配对时让位于主 LIFO 栈，防止 `<td><max-min>x<max-min 且 y>0</max-min></td>` 抢占真实闭合，
+    /// 同时保留主栈严格 LIFO（覆盖 `<td><ocr-note class=outer><ocr-note 注释 x=1>注</ocr-note></td>` 与 `<td>x<max-min>0; <max-min 注释 x=1>note</max-min></td>`）。
+    provisional_bare_custom: bool,
 }
 
 /// 判断 `chars[open] == '<'` 是否真正开启一个合法 HTML 标签，返回 `TagMatch`：
@@ -534,7 +523,7 @@ fn find_html_tag_end_inner(
                     close: j + 2,
                     self_closing: false,
                     keep_unmatched_custom: false,
-                    custom_opener: CustomOpenerKind::Ordinary,
+                    provisional_bare_custom: false,
                 });
             }
         }
@@ -560,7 +549,7 @@ fn find_html_tag_end_inner(
                     close: j,
                     self_closing: false,
                     keep_unmatched_custom: false,
-                    custom_opener: CustomOpenerKind::Ordinary,
+                    provisional_bare_custom: false,
                 });
             }
             if c == '<' {
@@ -581,11 +570,12 @@ fn find_html_tag_end_inner(
     let mut is_custom_open = false;
     let mut is_table_tag = false;
     let mut has_attr_value = false;
-    // 是否已获得强 HTML 属性证据（至少一个已完成引号属性值，或通过 `is_strong_unquoted_attr_name` 的无引号属性）；
+    let mut has_quoted_attr = false;
+    // 是否已获得强 HTML 属性证据（至少一个已完成引号属性值，或非数学左值的无引号属性）；
     // 起始标签上出现非标准裸属性（如 `隐藏` 或 `且`）时：
-    // - 普通标签须具备强属性证据才放行（保留 `<td 隐藏 title="Use <td> here">` / `<td 隐藏 colspan=2>` / `<td 隐藏 onclick=toggle()>` / `<td 隐藏 data-温度℃=20>`，
-    //   拦住 `t<tr 且 u=v 且 z>0` / `t<tr 且 a-b=0>` / `t<tr 且 u=>0`）；
-    // - 含连字符自定义起始标签（非自闭合）允许进入同单元格配对阶段由 `</tag>` 确认，未配对时再安全退回文本。
+    // - 普通标签须具备强属性证据才放行（保留 `<td 隐藏 title="Use <td> here">` / `<td 隐藏 colspan=2>` / `<td 隐藏 onclick=toggle()>` /
+    //   `<td 隐藏 data-温度℃=20>` / `<td 隐藏 列名=温度>` / `<td 隐藏 _=>`，拦住 `t<tr 且 u=v 且 z>0` / `t<tr 且 a-b=0>` / `t<tr 且 u=>0`）；
+    // - 含连字符自定义起始标签允许进入同单元格配对阶段由 `</tag>` 确认，未配对时再安全退回文本。
     let mut has_strong_attr = false;
     let mut has_suspect_bare_attr = false;
     // 仅当本次扫描曾在引号属性值内跨过后续 `<` 候选时，后续候选才可能重新踏入本次访问过的 AttrName 起点
@@ -611,7 +601,7 @@ fn find_html_tag_end_inner(
                         close: j,
                         self_closing: false,
                         keep_unmatched_custom: false,
-                        custom_opener: CustomOpenerKind::Ordinary,
+                        provisional_bare_custom: false,
                     });
                 }
                 if c == '/' {
@@ -637,7 +627,7 @@ fn find_html_tag_end_inner(
                         close: j,
                         self_closing: !is_closing,
                         keep_unmatched_custom: has_attr_value && valid,
-                        custom_opener: CustomOpenerKind::Ordinary,
+                        provisional_bare_custom: false,
                     });
                 }
                 if is_html_whitespace(c) {
@@ -652,13 +642,7 @@ fn find_html_tag_end_inner(
                         close: j,
                         self_closing: false,
                         keep_unmatched_custom: has_attr_value && strong_or_clean,
-                        custom_opener: if strong_or_clean {
-                            CustomOpenerKind::Ordinary
-                        } else if has_attr_value {
-                            CustomOpenerKind::ProvisionalAssigned
-                        } else {
-                            CustomOpenerKind::ProvisionalBare
-                        },
+                        provisional_bare_custom: !strong_or_clean && !has_attr_value,
                     });
                 }
                 if is_html_whitespace(c) {
@@ -673,6 +657,7 @@ fn find_html_tag_end_inner(
                         is_custom_open,
                         is_closing,
                         is_table_tag,
+                        has_quoted_attr,
                         has_strong_attr,
                         has_suspect_bare_attr,
                     );
@@ -729,13 +714,7 @@ fn find_html_tag_end_inner(
                             close: j,
                             self_closing: false,
                             keep_unmatched_custom: has_attr_value && strong_or_clean,
-                            custom_opener: if strong_or_clean {
-                                CustomOpenerKind::Ordinary
-                            } else if has_attr_value {
-                                CustomOpenerKind::ProvisionalAssigned
-                            } else {
-                                CustomOpenerKind::ProvisionalBare
-                            },
+                            provisional_bare_custom: !strong_or_clean && !has_attr_value,
                         });
                     }
                     state = TagState::ClosingSpace;
@@ -780,13 +759,7 @@ fn find_html_tag_end_inner(
                         close: j,
                         self_closing: false,
                         keep_unmatched_custom: has_attr_value && strong_or_clean,
-                        custom_opener: if strong_or_clean {
-                            CustomOpenerKind::Ordinary
-                        } else if has_attr_value {
-                            CustomOpenerKind::ProvisionalAssigned
-                        } else {
-                            CustomOpenerKind::ProvisionalBare
-                        },
+                        provisional_bare_custom: !strong_or_clean && !has_attr_value,
                     });
                 }
                 if c == '/' {
@@ -798,6 +771,7 @@ fn find_html_tag_end_inner(
                         is_custom_open,
                         is_closing,
                         is_table_tag,
+                        has_quoted_attr,
                         has_strong_attr,
                         has_suspect_bare_attr,
                     );
@@ -839,16 +813,20 @@ fn find_html_tag_end_inner(
                     return None;
                 }
                 if c == '>' {
-                    // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td data-_=>`、`<td 列名=>`、`<td 隐藏 rowspan=>`），避免丢掉单元格边界；
-                    // 若前面存在可疑裸属性，则要求已有强属性证据或当前缺值属性本身属于强 HTML 属性（放行 `<td 隐藏 rowspan=>`，拦住 `t<tr 且 u=>0`）。
+                    // 容错畸形表格标签缺失属性值（如 `<td rowspan=>`、`<td _=>`、`<td data-_=>`、`<td 列名=>`、`<td 隐藏 _=>`）：
+                    // 若前面已有完成引号属性（如 `<td title="Use <td> here" data-...=>`），直接恢复外层标签防泄露引号内 `<td>`；
+                    // 否则要求 `empty_ok`（拦住独立占位符 `<td data-...=>`）且遇可疑裸属性时具备非数学左值强证据（拦住 `t<tr 且 u=>0`）。
                     return (is_table_tag
-                        && empty_ok
-                        && (!has_suspect_bare_attr || has_strong_attr || strong_unquoted))
+                        && (has_quoted_attr
+                            || (empty_ok
+                                && (!has_suspect_bare_attr
+                                    || has_strong_attr
+                                    || strong_unquoted))))
                         .then_some(TagMatch {
                             close: j,
                             self_closing: false,
                             keep_unmatched_custom: false,
-                            custom_opener: CustomOpenerKind::Ordinary,
+                            provisional_bare_custom: false,
                         });
                 }
                 has_attr_value = true;
@@ -864,13 +842,7 @@ fn find_html_tag_end_inner(
                         close: j,
                         self_closing: false,
                         keep_unmatched_custom: has_attr_value && strong_or_clean,
-                        custom_opener: if strong_or_clean {
-                            CustomOpenerKind::Ordinary
-                        } else if has_attr_value {
-                            CustomOpenerKind::ProvisionalAssigned
-                        } else {
-                            CustomOpenerKind::ProvisionalBare
-                        },
+                        provisional_bare_custom: false,
                     });
                 }
                 if is_html_whitespace(c) {
@@ -884,6 +856,7 @@ fn find_html_tag_end_inner(
             }
             TagState::QuotedValue(q, _) => {
                 if c == q {
+                    has_quoted_attr = true;
                     has_strong_attr = true;
                     state = TagState::AttrSpace;
                     unquoted_scan_from = j + 1;
@@ -941,7 +914,7 @@ fn is_custom_element_tag_name(name: &str) -> bool {
 fn find_unmatched_custom_tag_indices(
     tokens: &[HtmlToken],
     token_keep_unmatched_custom: &[bool],
-    token_custom_opener: &[CustomOpenerKind],
+    token_provisional_bare_custom: &[bool],
 ) -> Vec<usize> {
     if !tokens.iter().any(|t| {
         matches!(
@@ -957,23 +930,14 @@ fn find_unmatched_custom_tag_indices(
     }
     #[derive(Default)]
     struct OpenerStacks {
-        /// 普通且无显式赋值的起始标签（依赖配对才能保留，如 `<max-min>`）
-        ordinary_unretained: Vec<usize>,
-        /// 含可疑裸属性但带显式赋值的暂缓起始标签（如 `<ocr-note 注释 x=1>`）
-        provisional_assigned: Vec<usize>,
-        /// 带强显式赋值的普通起始标签（即使未配对也能保留，如 `<ocr-note class=outer>`）
-        ordinary_retained: Vec<usize>,
-        /// 含可疑裸属性且无显式赋值的暂缓起始标签（如 `<ocr-note 注释>` 或 `x<max-min 且 y>0`）
+        /// 主 LIFO 栈：普通起始标签与带显式赋值的暂缓起始标签按最近就近配对
+        main: Vec<usize>,
+        /// 兜底栈：无显式赋值的可疑裸属性候选（如 `x<max-min 且 y>0`），仅当主栈为空时配对
         provisional_bare: Vec<usize>,
     }
     let mut cell_epoch: usize = 0;
     let mut tracker = TableCellTracker::default();
     let mut scope: Option<usize> = None;
-    // 闭合标签按四级优先级配对：
-    // 1) ordinary_unretained（保住真实 `<max-min>` 不被 `x<max-min 且 y>0` 抢占）
-    // 2) provisional_assigned（当外层 `<ocr-note class=outer>` 本身独立保留时，允许内层 `<ocr-note 注释 x=1>` 拿到闭合标签）
-    // 3) ordinary_retained（优先于无赋值比较式 `x<ocr-note 且 y>0`）
-    // 4) provisional_bare（孤立可疑裸属性配对，如 `<ocr-note 注释>…</ocr-note>`）
     let mut stacks: HashMap<(&str, Option<usize>), OpenerStacks> = HashMap::new();
     let mut matched = vec![false; tokens.len()];
 
@@ -1007,25 +971,19 @@ fn find_unmatched_custom_tag_indices(
             continue;
         }
         if let Some(base) = name.strip_prefix('/') {
-            if let Some(open_idx) = stacks.get_mut(&(base, scope)).and_then(|s| {
-                s.ordinary_unretained
-                    .pop()
-                    .or_else(|| s.provisional_assigned.pop())
-                    .or_else(|| s.ordinary_retained.pop())
-                    .or_else(|| s.provisional_bare.pop())
-            }) {
+            if let Some(open_idx) = stacks
+                .get_mut(&(base, scope))
+                .and_then(|s| s.main.pop().or_else(|| s.provisional_bare.pop()))
+            {
                 matched[open_idx] = true;
                 matched[idx] = true;
             }
         } else {
             let entry = stacks.entry((name.as_str(), scope)).or_default();
-            match token_custom_opener[idx] {
-                CustomOpenerKind::Ordinary if token_keep_unmatched_custom[idx] => {
-                    entry.ordinary_retained.push(idx);
-                }
-                CustomOpenerKind::Ordinary => entry.ordinary_unretained.push(idx),
-                CustomOpenerKind::ProvisionalAssigned => entry.provisional_assigned.push(idx),
-                CustomOpenerKind::ProvisionalBare => entry.provisional_bare.push(idx),
+            if token_provisional_bare_custom[idx] {
+                entry.provisional_bare.push(idx);
+            } else {
+                entry.main.push(idx);
             }
         }
     }
@@ -1078,7 +1036,7 @@ fn downgrade_tokens_to_text(tokens: Vec<HtmlToken>, unmatched: &[usize]) -> Vec<
 pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
     let mut token_keep_unmatched_custom = Vec::new();
-    let mut token_custom_opener = Vec::new();
+    let mut token_provisional_bare_custom = Vec::new();
     let mut i = 0usize;
     let mut text_start: Option<usize> = None;
     let mut hint = ScanHint::default();
@@ -1090,7 +1048,7 @@ pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
             if let Some(start) = text_start.take() {
                 tokens.push(HtmlToken::Text { start, end: i });
                 token_keep_unmatched_custom.push(false);
-                token_custom_opener.push(CustomOpenerKind::Ordinary);
+                token_provisional_bare_custom.push(false);
             }
             let name = parse_tag_name(chars, i, matched.close);
             tokens.push(HtmlToken::Tag {
@@ -1100,7 +1058,7 @@ pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
                 self_closing: matched.self_closing,
             });
             token_keep_unmatched_custom.push(matched.keep_unmatched_custom);
-            token_custom_opener.push(matched.custom_opener);
+            token_provisional_bare_custom.push(matched.provisional_bare_custom);
             i = matched.close + 1;
             continue;
         }
@@ -1115,12 +1073,12 @@ pub(crate) fn scan_html_tokens(chars: &[char]) -> Vec<HtmlToken> {
             end: chars.len(),
         });
         token_keep_unmatched_custom.push(false);
-        token_custom_opener.push(CustomOpenerKind::Ordinary);
+        token_provisional_bare_custom.push(false);
     }
     let unmatched = find_unmatched_custom_tag_indices(
         &tokens,
         &token_keep_unmatched_custom,
-        &token_custom_opener,
+        &token_provisional_bare_custom,
     );
     if unmatched.is_empty() {
         tokens
@@ -1429,6 +1387,8 @@ mod tests {
             <td 隐藏 onclick=toggle()>事件格</td>\
             <td 隐藏 v-on:click.stop=toggle>指令格</td>\
             <td 隐藏 rowspan=>裸属性加缺值合并行</td>\
+            <td 隐藏 _=>裸属性加下划线缺值</td>\
+            <td title=\"Use <td> here\" data-...=>引号加点号缺值</td>\
             <td data-_=>下划线数据缺值</td>\
             <td 隐藏 data-col1=2>裸属性加数据列</td>\
             <td 隐藏 data-温度℃=20>温度数据格</td>\
@@ -1436,6 +1396,7 @@ mod tests {
             <td><ocr-note 注释 code=CE0>配对注释格</ocr-note>与<ocr-note 注释 x=1>弱属性配对</ocr-note>与<ocr-note 注释 x=1 />自闭合后</td>\
             <td><ocr-note class=outer><ocr-note 注释 x=1>嵌套外层未闭</ocr-note></td>\
             <td><max-min>x<max-min 且 y>0</max-min></td>\
+            <td>x<max-min>0; <max-min 注释 x=1>后置配对</max-min></td>\
             <td>t<tr 且 u=v 且 z>0 与 t<tr 且 a-b=0 且 a-=1 与 t<tr 且 u=>0 与 x<a-b 且 u=v 且 z>0</td>\
             <td>A</td 隐藏 title=\"<td>\"><td>B</td -label title=\"<td>\">\
             <td>R</td data-range-1..5 title=\"<td>\"><td>S</td ±>\
@@ -1459,11 +1420,11 @@ mod tests {
             .filter(|t| matches!(t, HtmlToken::Tag { name, .. } if name == "/td"))
             .count();
         assert_eq!(
-            ex_td_opens, 30,
-            "应恰有 30 个 td（含 `<td 隐藏 列名=温度>`、`<td 隐藏 v-on:click.stop=toggle>`、`<td data-_=>`、嵌套 `<ocr-note class=outer><ocr-note 注释 x=1>` 与 `<max-min>` 不被抢占）"
+            ex_td_opens, 33,
+            "应恰有 33 个 td（含 `<td 隐藏 _=>`、`<td title=\"Use <td> here\" data-...=>`、`<td 隐藏 列名=温度>`、后置 `<max-min 注释 x=1>` 配对与残留属性闭合）"
         );
         assert_eq!(
-            ex_td_closes, 29,
+            ex_td_closes, 32,
             "闭合标签占位符 `</td data-…>` / `</td data-…=>` / `</td ...>` 不得误判为 /td（其中 1 格省略闭合）"
         );
         let ex_tr_opens = ex_tokens
@@ -1500,6 +1461,8 @@ mod tests {
                 "事件格",
                 "指令格",
                 "裸属性加缺值合并行",
+                "裸属性加下划线缺值",
+                "引号加点号缺值",
                 "下划线数据缺值",
                 "裸属性加数据列",
                 "温度数据格",
@@ -1511,6 +1474,8 @@ mod tests {
                 "自闭合后",
                 "嵌套外层未闭",
                 "x<max-min 且 y>0",
+                "x<max-min>0; ",
+                "后置配对",
                 "t<tr 且 u=v 且 z>0 与 t<tr 且 a-b=0 且 a-=1 与 t<tr 且 u=>0 与 x<a-b 且 u=v 且 z>0",
                 "A",
                 "B",
