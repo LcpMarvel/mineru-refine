@@ -5,6 +5,6 @@
   "type": "module",
   "description": "Vendored runtime deps for the mineru-refine Claude Code plugin scripts. setup 阶段在本目录跑 `bun install`。",
   "dependencies": {
-    "mineru-refine": "^0.12.0"
+    "mineru-refine": "^0.13.0"
   }
 }

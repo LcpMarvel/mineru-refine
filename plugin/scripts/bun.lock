@@ -5,19 +5,19 @@
     "": {
       "name": "mineru-refine-plugin-scripts",
       "dependencies": {
-        "mineru-refine": "^0.12.0",
+        "mineru-refine": "^0.13.0",
       },
     },
   },
   "packages": {
-    "mineru-refine": ["mineru-refine@0.12.0", "", { "optionalDependencies": { "mineru-refine-darwin-arm64": "0.12.0", "mineru-refine-darwin-x64": "0.12.0", "mineru-refine-linux-arm64-gnu": "0.12.0", "mineru-refine-linux-x64-gnu": "0.12.0" } }, "sha512-2Z/RJzJ30l8GJVT5Qf1fPTkL0ZIqW5rxdGZGbh9iECzAAWMPi8Z3F4sh9w/+7sBEVAfr/tG/fADBRCqRFKGdsw=="],
+    "mineru-refine": ["mineru-refine@0.13.0", "", { "optionalDependencies": { "mineru-refine-darwin-arm64": "0.13.0", "mineru-refine-darwin-x64": "0.13.0", "mineru-refine-linux-arm64-gnu": "0.13.0", "mineru-refine-linux-x64-gnu": "0.13.0" } }, "sha512-WgoISdJxJS47JKBz5A+9bPpvjY9NUZXLi6Q5hiNeEnxHGZMn3gQO6v7OcfKy5Fn6DJKI79BdJICuC3idVbE1jw=="],
 
-    "mineru-refine-darwin-arm64": ["mineru-refine-darwin-arm64@0.12.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-LIrMwuhHqswNEvXG4zA6ZvYBcIGWKJm19fK4RQLcpQ1znJCcElbrmecSNsMMt6qrvo7oT8IOKSMMx+SlSqb0bQ=="],
+    "mineru-refine-darwin-arm64": ["mineru-refine-darwin-arm64@0.13.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-Ow+Ejps0QRrt8duLFTUPwkf3gc+TK3M2fiBYG8mY1MHdwmT9lJ1RdJPN126EX2UCbW9DumjeZyKVscRdDlA5iQ=="],
 
-    "mineru-refine-darwin-x64": ["mineru-refine-darwin-x64@0.12.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-4q5/1R0nFl57sQG3iVKEkI24wzqAhw+nr5jiqruqwdAW48JaLCvMbgHVLrF2fczxHzVcz+7OzegzqFI6wafzzA=="],
+    "mineru-refine-darwin-x64": ["mineru-refine-darwin-x64@0.13.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-SjVeIOfmuvXhuTTugogA9y8SlnqBOsNMzbsK0G4PucMCpg3Xyedjjhv6bRFCJteNQf8gnC9EifToM1stt6HKzQ=="],
 
-    "mineru-refine-linux-arm64-gnu": ["mineru-refine-linux-arm64-gnu@0.12.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-iPK9Xu70rQtQFseFZIilIwLNc2eSmQsVMhpyc1rEy0hOkqqVrNlR9/Vk//PsIT/L7tFcomzqc6E75Awjp5a6Qw=="],
+    "mineru-refine-linux-arm64-gnu": ["mineru-refine-linux-arm64-gnu@0.13.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-m8NummbXDA+WC1C0jugmenm2lOszZsvexSYgX2RAUCq84PrJY85AEp2asqoDV2RlnMlzt0HxmMYYdUM231bGkA=="],
 
-    "mineru-refine-linux-x64-gnu": ["mineru-refine-linux-x64-gnu@0.12.0", "", { "os": "linux", "cpu": "x64" }, "sha512-cdWLDaUni8aLwP2zW5/ICrZ5AjAfmSvwSIV6E6482PcVai35Z61sHkCWBTu6O4mk7t1ktaStwqIbghkpf4DuNQ=="],
+    "mineru-refine-linux-x64-gnu": ["mineru-refine-linux-x64-gnu@0.13.0", "", { "os": "linux", "cpu": "x64" }, "sha512-Wya7yM0ysupdbvqSNScGMKR4+y36N1WMQj77ax9NvHZrXxhtgQ+RpRJKtHIiD5VpH6tf00qLO9Oy0uBbMqBKYg=="],
   }
 }
