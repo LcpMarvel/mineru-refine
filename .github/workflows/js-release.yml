@@ -1,6 +1,9 @@
-# npm 发布：打 tag（v*）触发，四平台并行构建 → 测试 → 发布 4 个平台子包 + 主包。
-# 前置：仓库 secrets 里配 NPM_TOKEN（granular token，Read/Write，作用域选 All packages，
-# 否则无法创建新的平台子包）。手动跑 workflow_dispatch 只构建+测试，不发布。
+# npm 发布：打 tag（v*）触发，四平台并行构建 → 测试 → Trusted Publishing（OIDC）发布 4 个平台子包 + 主包。
+# 前置（一次性）：在 npmjs.com 给 5 个已存在的包（mineru-refine 及 4 个平台子包）各自配置 Trusted Publisher——
+#   npmjs.com → 包页面 → Settings → Trusted Publisher → GitHub Actions：
+#   owner: LcpMarvel, repo: mineru-refine, workflow: js-release.yml, environment: npm。
+#   无需配置 NPM_TOKEN Secret（依赖 Node 24 / npm >= 11.5.1 原生 OIDC 换取临时凭证并自动签发 provenance）。
+# 手动跑 workflow_dispatch 默认只构建+测试；勾选 publish 输入可强制发布（补发用）。
 name: JS Release
 
 on:
@@ -8,6 +11,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: '构建后发布到 npm（tag 触发时总是发布，无视此项）'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -103,17 +111,21 @@ jobs:
     needs:
       - build
       - test
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/mineru-refine
     permissions:
-      contents: write # napi pre-publish 会创建 GitHub Release
-      id-token: write # npm provenance
+      contents: write # napi pre-publish 会创建 GitHub Release 并上传 .node 资产
+      id-token: write # npm Trusted Publishing（OIDC）与 provenance
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # npm Trusted Publishing（OIDC）要求 npm >= 11.5.1，Node 24 默认自带兼容版本
+          node-version: 24
       - name: Install dependencies
         run: bun install
       - name: Create npm dirs
@@ -128,12 +140,12 @@ jobs:
         run: ls -R npm
       - name: Publish
         run: |
+          node -v && npm -v
           npm config set provenance true
-          # napi pre-publish 发平台子包时不带 --access public，新包 + provenance 会被 npm 拒绝
+          # napi pre-publish 发平台子包时不带 --access public，确保公开访问
           npm config set access public
-          echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" >> ~/.npmrc
+          # 不写 _authToken / 不传 NPM_TOKEN，让 npm >= 11.5.1 自动走 GitHub OIDC Trusted Publishing
           bunx napi pre-publish -t npm
           npm publish --access public
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
